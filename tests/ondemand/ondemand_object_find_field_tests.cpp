@@ -1022,8 +1022,7 @@ namespace object_tests {
   }
 
   // End-to-end for_each over an object whose keys are 63 characters long (the new
-  // maximum), so the full walk -- field_key_with_length deriving the length and
-  // match_raw classifying it -- works past the old 31-character limit.
+  // maximum), so the full walk works past the old 31-character limit.
   bool key_selector_long_keys_for_each() {
     TEST_START();
     using sel_t = ondemand::key_selector<
@@ -1050,6 +1049,31 @@ namespace object_tests {
       ASSERT_EQUAL(matched, 2);
       ASSERT_EQUAL(g_val, 7);
       ASSERT_EQUAL(c_val, 5);
+      return true;
+    }));
+    TEST_SUCCEED();
+  }
+
+  // No window tells these anagrams apart, so for_each() needs the length of each key. Also
+  // covers white space before colons, skipped containers and a repeated key.
+  bool key_selector_length_for_each() {
+    TEST_START();
+    using sel_t = ondemand::key_selector<"abc", "acb", "bac", "bca", "cab", "cba">;
+    static_assert(!sel_t::window.ok, "expected the path that needs the length of the key");
+    auto json = R"({"skipped" : {"abc": [1, {"cba": 2}]}, "abc"  : 3, "ab": 4, "abcd" : [5],
+      "abc": {"cba": 6}, "": 7, "cba"   :8, "bac":9})"_padded;
+    SUBTEST("for_each with anagrams", test_ondemand_doc(json, [&](auto doc_result) {
+      ondemand::object object;
+      ASSERT_SUCCESS( doc_result.get_object().get(object) );
+      std::array<uint64_t, sel_t::size()> values{};
+      auto result = object.for_each<sel_t>([&](std::size_t index, ondemand::value v) -> simdjson::error_code {
+        return v.get(values[index]);
+      });
+      ASSERT_SUCCESS( result.error );
+      ASSERT_EQUAL( result.matched_count, 3 );
+      ASSERT_EQUAL( values[0], 3 );
+      ASSERT_EQUAL( values[2], 9 );
+      ASSERT_EQUAL( values[5], 8 );
       return true;
     }));
     TEST_SUCCEED();
@@ -1299,6 +1323,7 @@ namespace object_tests {
            key_selector_matchers_agree() &&
            key_selector_long_keys() &&
            key_selector_long_keys_for_each() &&
+           key_selector_length_for_each() &&
            key_selector_window_prefix_quote_for_each() &&
            key_selector_describe() &&
 #endif

@@ -85,8 +85,8 @@ template <typename Selector, typename Func>
            std::is_invocable_v<Func&, std::size_t, value>
 simdjson_flatten simdjson_inline for_each_result object::for_each(Func&& on_match)
     noexcept(std::is_nothrow_invocable_v<Func&, std::size_t, value>) {
-  // Single pass driven directly by the value_iterator, mirroring
-  // find_field_unordered_raw + value(iter.child()). Compared to walking via
+  // Single pass driven directly by the value_iterator, with the steps of
+  // find_field_raw() for each field + value(iter.child()). Compared to walking via
   // object_iterator/field, this avoids constructing a simdjson_result<field> and
   // a field (key + value) for every field -- and the development-check bookkeeping
   // in object_iterator -- building a value only for the fields that actually match.
@@ -98,53 +98,53 @@ simdjson_flatten simdjson_inline for_each_result object::for_each(Func&& on_matc
 #endif
   value_iterator it = iter;
   std::size_t matched = 0;
-  // Track which selector indices have already matched, as a compile-time bitset
-  // (one 64-bit word per 64 keys): the callback fires once per key, on its first
-  // occurrence, and we stop as soon as every key has matched.
-  constexpr std::size_t seen_words = (Selector::size() + 63) / 64;
-  std::array<std::uint64_t, seen_words> seen{};
+  // Track the matched keys in a bitset of fixed size, one 64-bit word per 64 keys:
+  // the callback fires once per key, on its first occurrence, and we stop as soon
+  // as every key has matched.
+  constexpr std::size_t SEEN_WORDS = (Selector::size() + 63) / 64;
+  std::array<std::uint64_t, SEEN_WORDS> seen{};
   while (it.is_open()) {
     raw_json_string key;
     error_code error;
+    if ((error = it.field_key_and_colon(key))) {
+      it.abandon();
+      return {error, matched};
+    }
     std::size_t idx;
     if constexpr (Selector::window.ok) {
-      // A window selector confirms a key from its raw bytes alone (the closing
-      // quote bounds it), so we take the length-free path: field_key (no backward
-      // scan, mirroring the ordered find_field) feeding match_raw(raw_json_string).
-      if ((error = it.field_key().get(key))) { it.abandon(); return {error, matched}; }
-      if ((error = it.field_value())) { it.abandon(); return {error, matched}; }
+      // A window selector matches the raw key without computing its length.
       idx = Selector::match_raw(key);
     } else {
-      // Otherwise derive the key length from the structural index (the following
-      // ':' token) to feed the length-aware hash, avoiding a forward SIMD scan.
-      std::size_t key_len;
-      if ((error = it.field_key_with_length(key, key_len))) { it.abandon(); return {error, matched}; }
-      if ((error = it.field_value())) { it.abandon(); return {error, matched}; }
-      idx = Selector::match_raw(key.raw(), key_len);
+      // The other selectors also need the length, which the position of the colon
+      // gives without a forward SIMD scan.
+      idx = Selector::match_raw(key.raw(), it.field_key_length(key));
     }
-    if (idx < Selector::size()) {
-      const std::uint64_t seen_bit = std::uint64_t{1} << (idx & 63);
-      std::uint64_t &seen_word = seen[idx >> 6];
-      if (!(seen_word & seen_bit)) {
-        seen_word |= seen_bit;
-        value matched_value(it.child());
-        // The callback may return void or anything convertible to error_code
-        // (error_code itself, or a for_each_result from a nested for_each). When
-        // it yields an error_code, we stop at the first non-SUCCESS result and
-        // propagate it so the caller can surface value-parse errors (for example,
-        // a type mismatch on a matched field). A void-returning callback is
-        // responsible for handling its own errors.
-        if constexpr (std::is_convertible_v<decltype(on_match(idx, matched_value)), error_code>) {
-          // Unlike the internal-error paths above, a callback error does not
-          // abandon the iterator: we leave it recoverable so the caller can keep
-          // using the object (or its parent) after handling the error.
-          if ((error = on_match(idx, matched_value))) { return {error, matched}; }
-        } else {
-          on_match(idx, matched_value);
-        }
-        if (++matched >= Selector::size()) { break; }
+    const std::size_t word = idx >> 6;
+    const std::uint64_t bit = std::uint64_t{1} << (idx & 63);
+    if (idx >= Selector::size() || (seen[word] & bit)) {
+      // Not one of the keys, or a repeated one: nobody has touched the value.
+      if ((error = it.skip_field_value()) || (error = it.has_next_field().error())) {
+        it.abandon();
+        return {error, matched};
       }
+      continue;
     }
+    seen[word] |= bit;
+    value matched_value(it.child());
+    // The callback may return void or anything convertible to error_code
+    // (error_code itself, or a for_each_result from a nested for_each). When
+    // it yields an error_code, we stop at the first non-SUCCESS result and
+    // propagate it so the caller can surface value-parse errors (for example,
+    // a type mismatch on a matched field). A void-returning callback is
+    // responsible for handling its own errors.
+    if constexpr (std::is_convertible_v<decltype(on_match(idx, matched_value)), error_code>) {
+      // Unlike a parse error, a callback error does not abandon the
+      // iterator: the caller can go on with the parent of the object.
+      if ((error = on_match(idx, matched_value))) { return {error, matched}; }
+    } else {
+      on_match(idx, matched_value);
+    }
+    if (++matched >= Selector::size()) { break; }
     // Mirror object_iterator::operator++'s safety rail: if the callback consumed
     // the value and left the iterator closed or in error (e.g. a void callback
     // that swallowed a fatal sub-iteration error), stop here rather than calling

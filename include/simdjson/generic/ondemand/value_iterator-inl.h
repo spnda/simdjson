@@ -422,20 +422,13 @@ simdjson_warn_unused simdjson_inline simdjson_result<raw_json_string> value_iter
   return raw_json_string(key);
 }
 
-simdjson_warn_unused simdjson_inline error_code value_iterator::field_key_with_length(raw_json_string &key, std::size_t &len) noexcept {
-  assert_at_next();
-
-  const uint8_t *k = _json_iter->return_current_and_advance();
-  if (*(k++) != '"') { return report_error(TAPE_ERROR, "Object key is not a string"); }
-  // After return_current_and_advance(), the current token is the ':' that follows
-  // the key. The closing quote sits just before it (only JSON whitespace may
+simdjson_inline std::size_t value_iterator::field_key_length(raw_json_string key) const noexcept {
+  // The closing quote sits just before the colon (only JSON whitespace may
   // intervene), so step back from the ':' to the closing quote to get the length.
   // In minified JSON this is a single back-step.
-  const char *q = reinterpret_cast<const char *>(_json_iter->peek());
+  const char *q = reinterpret_cast<const char *>(_json_iter->peek(-1));
   do { --q; } while (*q != '"');
-  key = raw_json_string(k);
-  len = static_cast<std::size_t>(q - reinterpret_cast<const char *>(k));
-  return SUCCESS;
+  return static_cast<std::size_t>(q - key.raw());
 }
 
 simdjson_warn_unused simdjson_inline error_code value_iterator::field_value() noexcept {
