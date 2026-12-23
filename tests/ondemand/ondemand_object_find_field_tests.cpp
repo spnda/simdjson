@@ -361,6 +361,32 @@ namespace object_tests {
     TEST_SUCCEED();
   }
 
+  // A missing comma that for_each() reaches on the way to the next field abandons the
+  // document, after a selected field as after any other.
+  bool object_for_each_missing_comma() {
+    TEST_START();
+    auto json = R"({"x":1 "id":2})"_padded;
+    ondemand::parser parser;
+    ondemand::document doc;
+    ondemand::object object;
+    int64_t x{}, id{};
+
+    ASSERT_SUCCESS( parser.iterate(json).get(doc) );
+    ASSERT_SUCCESS( doc.get_object().get(object) );
+    auto unselected = object.for_each<"id">(id);
+    ASSERT_ERROR( unselected.error, TAPE_ERROR );
+    ASSERT_EQUAL( unselected.matched_count, 0u );
+    ASSERT_FALSE( doc.is_alive() );
+
+    ASSERT_SUCCESS( parser.iterate(json).get(doc) );
+    ASSERT_SUCCESS( doc.get_object().get(object) );
+    auto selected = object.for_each<"x", "id">(x, id);
+    ASSERT_ERROR( selected.error, TAPE_ERROR );
+    ASSERT_EQUAL( selected.matched_count, 1u );
+    ASSERT_FALSE( doc.is_alive() );
+    TEST_SUCCEED();
+  }
+
   // Exercises the variadic for_each forms using ONLY non-throwing operations
   // (direct variable binding via value::get, and error_code-returning lambdas),
   // so this test compiles and runs in builds with SIMDJSON_EXCEPTIONS=OFF. It
@@ -1265,6 +1291,7 @@ namespace object_tests {
 #if SIMDJSON_SUPPORTS_CONCEPTS
            object_find_field_key_selector() &&
            object_for_each_callback_error() &&
+           object_for_each_missing_comma() &&
            object_for_each_variadic_no_exceptions() &&
            key_selector_doc_bind_variables() &&
            key_selector_doc_matched_count() &&
