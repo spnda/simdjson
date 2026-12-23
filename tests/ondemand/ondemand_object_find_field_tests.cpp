@@ -173,6 +173,91 @@ namespace object_tests {
     TEST_SUCCEED();
   }
 
+  // Skipping stops right after the closing bracket, wherever that bracket falls within the
+  // tokens that are left in the document.
+  bool skip_container_boundaries() {
+    TEST_START();
+    ondemand::parser parser;
+    for (size_t n = 0; n <= 9; n++) {
+      std::string scalars, pairs;
+      for (size_t i = 0; i < n; i++) {
+        if (i) {
+          scalars += ",";
+          pairs += ",";
+        }
+        scalars += "1";
+        pairs += "\"k\":1";
+      }
+      const std::string separator = n ? "," : "";
+      const std::string containers[] = {
+        "[" + scalars + "]",
+        "[" + scalars + separator + "[]]",
+        "{" + pairs + "}",
+        "[[[" + scalars + "]]]",
+        "{" + pairs + separator + "\"o\":{\"p\":[{}]}}"
+      };
+      for (const std::string &container : containers) {
+        ondemand::document doc;
+        uint64_t next{};
+        const padded_string before_field(std::string("{\"skip\":") + container + ",\"next\":7}");
+        ASSERT_SUCCESS( parser.iterate(before_field).get(doc) );
+        ASSERT_SUCCESS( doc.find_field("next").get(next) );
+        ASSERT_EQUAL( next, 7 );
+
+        // Zero to three closing brackets follow the container.
+        for (size_t depth = 0; depth <= 3; depth++) {
+          const padded_string at_end(std::string(depth, '[') + container + std::string(depth, ']'));
+          // Reading the whole document skips up to its very last token.
+          std::string_view raw;
+          ASSERT_SUCCESS( parser.iterate(at_end).get(doc) );
+          ASSERT_SUCCESS( doc.raw_json().get(raw) );
+          ASSERT_EQUAL( raw.size(), at_end.size() );
+
+          if (depth == 0) {
+            continue;
+          }
+          ondemand::array array;
+          ASSERT_SUCCESS( parser.iterate(at_end).get(doc) );
+          size_t count{};
+          ASSERT_SUCCESS( doc.get_array().get(array) );
+          ASSERT_SUCCESS( array.count_elements().get(count) );
+          ASSERT_EQUAL( count, 1 );
+        }
+      }
+
+      // The container that is skipped never closes.
+      ondemand::document doc;
+      ondemand::object object;
+      const padded_string unclosed(std::string("{\"skip\":[[") + scalars + "}");
+      ASSERT_SUCCESS( parser.iterate(unclosed).get(doc) );
+      ASSERT_SUCCESS( doc.get_object().get(object) );
+      ASSERT_ERROR( object.find_field("next"), INCOMPLETE_ARRAY_OR_OBJECT );
+
+      // The container that is skipped was read in part, a few levels down.
+      const padded_string partial(std::string("{\"skip\":{\"a\":[[2,") + (n ? scalars : "1") + "],3],\"b\":4},\"next\":7}");
+      ondemand::object skip;
+      ondemand::array outer;
+      uint64_t first{}, next{};
+      ASSERT_SUCCESS( parser.iterate(partial).get(doc) );
+      ASSERT_SUCCESS( doc.get_object().get(object) );
+      ASSERT_SUCCESS( object.find_field("skip").get_object().get(skip) );
+      ASSERT_SUCCESS( skip.find_field("a").get_array().get(outer) );
+      for (auto element : outer) {
+        ondemand::array inner;
+        ASSERT_SUCCESS( element.get_array().get(inner) );
+        for (auto value : inner) {
+          ASSERT_SUCCESS( value.get(first) );
+          break;
+        }
+        break;
+      }
+      ASSERT_EQUAL( first, 2 );
+      ASSERT_SUCCESS( object.find_field("next").get(next) );
+      ASSERT_EQUAL( next, 7 );
+    }
+    TEST_SUCCEED();
+  }
+
 #if SIMDJSON_SUPPORTS_CONCEPTS
   bool object_find_field_key_selector() {
     TEST_START();
@@ -1174,6 +1259,7 @@ namespace object_tests {
            document_object_find_field_unordered() &&
            value_object_find_field_unordered() &&
            object_find_field() &&
+           skip_container_boundaries() &&
            document_object_find_field() &&
            value_object_find_field() &&
 #if SIMDJSON_SUPPORTS_CONCEPTS

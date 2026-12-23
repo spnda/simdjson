@@ -123,7 +123,12 @@ simdjson_never_inline bool json_iterator::balanced(const uint8_t *json, token_po
 
 
 // Depth change of each structural character when skipping: +1 for [ and {, -1 for ] and }.
+// As wide as the depth on x64, which can then add an entry straight from memory.
+#if SIMDJSON_IS_X86_64
+static constexpr int32_t skip_depth_delta[256] = {
+#else
 static constexpr int8_t skip_depth_delta[256] = {
+#endif // SIMDJSON_IS_X86_64
   0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
   0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
   0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,-1,0,0,
@@ -176,6 +181,63 @@ simdjson_never_inline bool json_iterator::string_is_key(const uint8_t *json, tok
   return true;
 }
 
+// Reads the positions of two tokens. On x64 one load reads both, because the loads limit
+// find_closing() there.
+simdjson_inline void load_two_positions(token_position pos, uint32_t &first, uint32_t &second) noexcept {
+#if SIMDJSON_IS_X86_64
+  uint64_t both;
+  std::memcpy(&both, pos, sizeof(both));
+  first = uint32_t(both);
+  second = uint32_t(both >> 32);
+#else
+  first = pos[0];
+  second = pos[1];
+#endif // SIMDJSON_IS_X86_64
+}
+
+// Takes the position and the depth by value: the byte loads may alias the iterator, which would
+// force a store of both on every token. A token changes the depth by at most one, so remaining
+// cannot jump over zero.
+simdjson_inline json_iterator::skip_result
+json_iterator::find_closing(const uint8_t *json, token_position pos, const token_position end,
+                            depth_t remaining) noexcept {
+  SIMDJSON_ASSUME( remaining >= 1 );
+  // Test for the end of the input once for every four tokens. The four steps are written out,
+  // because GCC does not always unroll a loop over them.
+  while (end - pos >= 4) {
+    uint32_t first;
+    uint32_t second;
+
+    load_two_positions(pos, first, second);
+    ++pos;
+    remaining += skip_depth_delta[json[first]];
+    if (remaining == 0) {
+      return {pos, 0};
+    }
+    ++pos;
+    remaining += skip_depth_delta[json[second]];
+    if (remaining == 0) {
+      return {pos, 0};
+    }
+
+    load_two_positions(pos, first, second);
+    ++pos;
+    remaining += skip_depth_delta[json[first]];
+    if (remaining == 0) {
+      return {pos, 0};
+    }
+    ++pos;
+    remaining += skip_depth_delta[json[second]];
+    if (remaining == 0) {
+      return {pos, 0};
+    }
+  }
+  while (pos < end && remaining != 0) {
+    remaining += skip_depth_delta[json[*pos++]];
+  }
+  return {pos, remaining};
+}
+
 // GCC 7 warns when the first line of this function is inlined away into oblivion due to the caller
 // relating depth and parent_depth, which is a desired effect. The warning does not show up if the
 // skip_child() function is not marked inline).
@@ -185,24 +247,15 @@ simdjson_warn_unused simdjson_inline error_code json_iterator::skip_rest(depth_t
   // Now that we've considered the first value, we only increment/decrement for arrays/objects.
   //
   // Without logging, look up the depth change of each token in a table instead of branching
-  // on it: the next byte is hard to predict, so a switch mispredicts often. The loop also keeps
-  // the position and depth in locals, because the byte loads are char loads that may alias
-  // token._position and _depth, which would force a store of both on every token.
+  // on it: the next byte is hard to predict, so a switch mispredicts often.
   if (!logger::LOG_ENABLED) {
-    token_position pos = token.position();
-    const token_position end = end_position();
-    const uint8_t *const json = token.buf;
-    depth_t depth = _depth;
-    while (pos < end) {
-      depth += skip_depth_delta[json[*pos++]];
-      if (depth <= parent_depth) {
-        token.set_position(pos);
-        _depth = depth;
-        return SUCCESS;
-      }
+    const skip_result skipped = find_closing(token.buf, token.position(), end_position(), _depth - parent_depth);
+    token.set_position(skipped.position);
+    _depth = parent_depth + skipped.remaining;
+    // Zero on success and never negative: testing for <= 0 only gives better code.
+    if (skipped.remaining <= 0) {
+      return SUCCESS;
     }
-    token.set_position(pos);
-    _depth = depth;
     return report_error(INCOMPLETE_ARRAY_OR_OBJECT, "not enough close braces");
   }
 

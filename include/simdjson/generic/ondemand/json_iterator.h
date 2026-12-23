@@ -383,6 +383,19 @@ protected:
   /// The end of the buffer.
   simdjson_inline token_position end() const noexcept;
 
+  struct skip_result {
+    token_position position;
+    depth_t remaining;
+  };
+  /**
+   * Skips tokens from position until remaining (at least 1) containers have closed that were not
+   * opened on the way. On success, the returned position is just past the closing bracket and
+   * remaining is zero. At the end of the input, remaining is the number of containers still open.
+   * The types of the brackets are not matched.
+   */
+  static simdjson_inline skip_result find_closing(const uint8_t *json, token_position position,
+                                                  token_position end, depth_t remaining) noexcept;
+
   friend class document;
   friend class document_stream;
   friend class object;
