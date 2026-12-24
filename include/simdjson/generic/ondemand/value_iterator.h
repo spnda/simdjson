@@ -187,11 +187,19 @@ public:
 
 #if SIMDJSON_SUPPORTS_CONCEPTS
   /**
+   * The integers that are read as numbers. A char is read from a string.
+   */
+  template <typename T>
+  static constexpr bool is_integer_type = std::is_same_v<T, signed char> || std::is_same_v<T, unsigned char> ||
+      std::is_same_v<T, short> || std::is_same_v<T, unsigned short> || std::is_same_v<T, int> || std::is_same_v<T, unsigned int> ||
+      std::is_same_v<T, long> || std::is_same_v<T, unsigned long> || std::is_same_v<T, long long> || std::is_same_v<T, unsigned long long>;
+
+  /**
    * Whether read_scalar() can read a T: its value is a single token.
    */
   template <typename T>
-  static constexpr bool is_scalar_type = std::is_same_v<T, std::uint64_t> || std::is_same_v<T, std::int64_t> ||
-      std::is_same_v<T, double> || std::is_same_v<T, bool> || std::is_same_v<T, std::string_view>;
+  static constexpr bool is_scalar_type = std::is_same_v<T, bool> || is_integer_type<T> || std::is_same_v<T, double> ||
+      std::is_same_v<T, float> || std::is_same_v<T, std::string_view> || std::is_same_v<T, std::string>;
 
   /**
    * Reads the scalar that starts at json, as the getters do, but without looking at or changing

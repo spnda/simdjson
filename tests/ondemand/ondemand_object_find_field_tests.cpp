@@ -464,6 +464,24 @@ namespace object_tests {
     ASSERT_EQUAL( s1, "a\n" );
     ASSERT_EQUAL( s2, "b" );
 
+    // Smaller numbers and strings with their own memory, at the limits of their types.
+    const auto limits = R"({"u8":255,"i8":-128,"i16":32767,"u32":4294967295,"i32":-2147483648,"f":0.1,"text":"a\u00e9\n","long":"0123456789012345678901234567890123456789"})"_padded;
+    ASSERT_SUCCESS( parser.iterate(limits).get(doc) );
+    ASSERT_SUCCESS( doc.get_object().get(object) );
+    std::uint8_t u8{};
+    std::int8_t i8{};
+    std::int16_t i16{};
+    std::uint32_t u32{};
+    std::int32_t i32{};
+    float f{};
+    std::string text{"previous"}, longer{};
+    ASSERT_SUCCESS( (object.for_each<"u8", "i8", "i16", "u32", "i32", "f", "text", "long">(u8, i8, i16, u32, i32, f, text, longer)) );
+    ASSERT_TRUE( u8 == 255 && i8 == -128 && i16 == 32767 );
+    ASSERT_TRUE( u32 == 4294967295 && i32 == -2147483647 - 1 );
+    ASSERT_EQUAL( f, 0.1f );
+    ASSERT_EQUAL( text, "a\xc3\xa9\n" );
+    ASSERT_EQUAL( longer, "0123456789012345678901234567890123456789" );
+
     // Values that are not scalars or not read in place.
     ASSERT_SUCCESS( parser.iterate(json).get(doc) );
     ASSERT_SUCCESS( doc.get_object().get(object) );
@@ -513,12 +531,22 @@ namespace object_tests {
     }
     for (const char *value : {"\"1\"", "[1]", "{}", "null", "1e400"}) {
       ASSERT_TRUE( for_each_reports<double>(value) );
+      ASSERT_TRUE( for_each_reports<float>(value) );
+    }
+    for (const char *value : {"\"1\"", "-1", "1.5", "[1]", "null", "4294967296", "18446744073709551616"}) {
+      ASSERT_TRUE( for_each_reports<std::uint32_t>(value) );
+      ASSERT_TRUE( for_each_reports<std::uint8_t>(value) );
+    }
+    for (const char *value : {"\"1\"", "1.5", "[1]", "null", "2147483648", "-2147483649", "9223372036854775808"}) {
+      ASSERT_TRUE( for_each_reports<std::int32_t>(value) );
+      ASSERT_TRUE( for_each_reports<std::int8_t>(value) );
     }
     for (const char *value : {"\"true\"", "[true]", "{\"a\":1}", "null", "1", "nalse", "tru"}) {
       ASSERT_TRUE( for_each_reports<bool>(value) );
     }
     for (const char *value : {"1", "[\"a\"]", "{\"a\":1}", "null", "\"\\x\""}) {
       ASSERT_TRUE( for_each_reports<std::string_view>(value) );
+      ASSERT_TRUE( for_each_reports<std::string>(value) );
     }
     TEST_SUCCEED();
   }

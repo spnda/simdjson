@@ -448,12 +448,29 @@ simdjson_warn_unused simdjson_inline bool value_iterator::read_scalar(const uint
   static_assert(is_scalar_type<T>);
   if constexpr (std::is_same_v<T, std::string_view>) {
     return *json == '"' && raw_json_string(json + 1).unescape(json_iter(), false).get(target) == SUCCESS;
+  } else if constexpr (std::is_same_v<T, std::string>) {
+    return *json == '"' && json_iter().unescape(raw_json_string(json + 1), target, false) == SUCCESS;
   } else if constexpr (std::is_same_v<T, std::uint64_t>) {
     return numberparsing::parse_unsigned(json).get(target) == SUCCESS;
   } else if constexpr (std::is_same_v<T, std::int64_t>) {
     return numberparsing::parse_integer(json).get(target) == SUCCESS;
+  } else if constexpr (is_integer_type<T>) {
+    std::conditional_t<std::is_signed_v<T>, std::int64_t, std::uint64_t> number;
+    error_code error;
+    if constexpr (std::is_signed_v<T>) {
+      error = numberparsing::parse_integer(json).get(number);
+    } else {
+      error = numberparsing::parse_unsigned(json).get(number);
+    }
+    if (error || !std::in_range<T>(number)) {
+      return false;
+    }
+    target = T(number);
+    return true;
   } else if constexpr (std::is_same_v<T, double>) {
     return numberparsing::parse_double(json).get(target) == SUCCESS;
+  } else if constexpr (std::is_same_v<T, float>) {
+    return numberparsing::parse_float(json).get(target) == SUCCESS;
   } else {
     return parse_bool(json).get(target) == SUCCESS;
   }
