@@ -829,14 +829,60 @@ struct key_selector {
 
   static constexpr std::size_t size() noexcept { return N; }
 
+  // A key is known by its row while an object is walked, as long as one word has a bit for every row: that saves
+  // loading the index. Otherwise by its index.
+  static constexpr std::size_t row_count = table.index.size();
+  static constexpr bool is_known_by_row = row_count <= 64;
+  static constexpr std::size_t id_count = is_known_by_row ? row_count : N;
+
+  // The id of the key at selector index i.
+  static constexpr std::size_t id_of(const std::size_t i) noexcept {
+    if (!is_known_by_row) {
+      return i;
+    }
+
+    std::size_t row = 0;
+    while (table.index[row] != i) {
+      ++row;
+    }
+    return row;
+  }
+
+  // The selector index of the key with this id.
+  static simdjson_really_inline std::size_t index_of(const std::size_t id) noexcept {
+    const std::size_t index = is_known_by_row ? table.index[id] : id;
+    SIMDJSON_ASSUME(index < N); // empty rows never match
+    return index;
+  }
+
+  // Like match_raw(), but returns the id of the key, or id_count on miss.
+  static simdjson_really_inline std::size_t match_id(const char *p, std::size_t len) noexcept {
+    if constexpr (is_known_by_row) {
+      return match_row(p, len);
+    } else {
+      return match_raw(p, len);
+    }
+  }
+
   /**
    * Look up a JSON key. p must point just after an opening quote in a padded
    * simdjson buffer, and len must be the length of the key (the distance to its
    * closing quote). Returns the selector index in [0, N) on match, or N on miss.
    */
-  static simdjson_really_inline std::size_t match_raw(const char *p, [[maybe_unused]] std::size_t len) noexcept {
+  static simdjson_really_inline std::size_t match_raw(const char *p, std::size_t len) noexcept {
+    const std::size_t row = match_row(p, len);
+    if (row == row_count) {
+      return N;
+    }
+    const std::size_t index = table.index[row];
+    SIMDJSON_ASSUME(index < N); // empty rows never match
+    return index;
+  }
+
+  // The row of the key in the table, or row_count on miss.
+  static simdjson_really_inline std::size_t match_row(const char *p, [[maybe_unused]] std::size_t len) noexcept {
     if constexpr (is_compared_directly) {
-      return table.rows[0].matches(p) ? 0 : N;
+      return table.rows[0].matches(p) ? 0 : row_count;
     }
 
     std::uint32_t hash = 0;
@@ -858,12 +904,10 @@ struct key_selector {
     std::size_t row = key_selector_detail::slot_of(hash, plan) * plan.rows_per_slot;
     for (std::size_t i = 0; i < plan.rows_per_slot; ++i, ++row) {
       if (table.hash[row] == hash && table.rows[row].matches(p)) {
-        const std::size_t index = table.index[row];
-        SIMDJSON_ASSUME(index < N); // empty rows never match
-        return index;
+        return row;
       }
     }
-    return N;
+    return row_count;
   }
 
   /**

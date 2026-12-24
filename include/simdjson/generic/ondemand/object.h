@@ -537,6 +537,14 @@ public:
 #endif // SIMDJSON_STATIC_REFLECTION
 #endif // SIMDJSON_SUPPORTS_CONCEPTS
 protected:
+#if SIMDJSON_SUPPORTS_CONCEPTS
+  /**
+   * The loop of for_each(). See key_selector_for_each_detail for the two kinds of Handlers.
+   */
+  template <typename Selector, typename Handlers>
+  simdjson_inline for_each_result walk_fields(const Handlers &handlers);
+#endif // SIMDJSON_SUPPORTS_CONCEPTS
+
   /**
    * Go to the end of the object, no matter where you are right now.
    */

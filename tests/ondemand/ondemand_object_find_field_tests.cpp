@@ -433,6 +433,96 @@ namespace object_tests {
     TEST_SUCCEED();
   }
 
+  // Targets of the same type share their code: each must still get the value of its own key.
+  bool object_for_each_targets_of_one_type() {
+    TEST_START();
+    const auto json = R"({"s2":"b","skipped":[1],"u2":2,"b2":false,"o2":{"x":20},"i1":-1,"d1":1.5,"u1":1,"s1":"a\n","d2":-2,"b1":true,"i2":-2,"o1":{"x":10}})"_padded;
+    ondemand::parser parser;
+    ondemand::document doc;
+    ondemand::object object;
+    ASSERT_SUCCESS( parser.iterate(json).get(doc) );
+    ASSERT_SUCCESS( doc.get_object().get(object) );
+
+    std::uint64_t u1{}, u2{};
+    std::int64_t i1{}, i2{};
+    double d1{}, d2{};
+    bool b1{}, b2{true};
+    std::string_view s1, s2;
+    ondemand::raw_json_string r1, r2;
+    const auto result = object.for_each<"u1", "u2", "i1", "i2", "d1", "d2", "b1", "b2", "s1", "s2">(
+        u1, u2, i1, i2, d1, d2, b1, b2, s1, s2);
+    ASSERT_SUCCESS( result.error );
+    ASSERT_EQUAL( result.matched_count, 10 );
+    ASSERT_EQUAL( u1, 1 );
+    ASSERT_EQUAL( u2, 2 );
+    ASSERT_EQUAL( i1, -1 );
+    ASSERT_EQUAL( i2, -2 );
+    ASSERT_EQUAL( d1, 1.5 );
+    ASSERT_EQUAL( d2, -2 );
+    ASSERT_TRUE( b1 );
+    ASSERT_FALSE( b2 );
+    ASSERT_EQUAL( s1, "a\n" );
+    ASSERT_EQUAL( s2, "b" );
+
+    // Values that are not scalars or not read in place.
+    ASSERT_SUCCESS( parser.iterate(json).get(doc) );
+    ASSERT_SUCCESS( doc.get_object().get(object) );
+    ASSERT_SUCCESS( (object.for_each<"s1", "s2">(r1, r2)) );
+    ASSERT_TRUE( r1 == "a\\n" );
+    ASSERT_TRUE( r2 == "b" );
+    TEST_SUCCEED();
+  }
+
+  // A value that does not fit its target gives the error of the getter and leaves the document where the getter does.
+  template <typename T>
+  bool for_each_reports(const char *value) {
+    const auto json = padded_string(std::string(R"({"a":{},"first":)") + value + R"(,"second":1,"other":2})");
+    ondemand::parser parser;
+    ondemand::document doc;
+    ondemand::object object;
+
+    T expected{};
+    ASSERT_SUCCESS( parser.iterate(json).get(doc) );
+    ASSERT_SUCCESS( doc.get_object().get(object) );
+    const simdjson::error_code error = object["first"].get(expected);
+    ASSERT_TRUE( error != SUCCESS );
+    const char *expected_location{};
+    ASSERT_SUCCESS( doc.current_location().get(expected_location) );
+
+    T first{}, second{};
+    std::uint64_t other{};
+    ASSERT_SUCCESS( parser.iterate(json).get(doc) );
+    ASSERT_SUCCESS( doc.get_object().get(object) );
+    const auto result = object.for_each<"first", "second", "other">(first, second, other);
+    ASSERT_ERROR( result.error, error );
+    ASSERT_EQUAL( result.matched_count, 0 );
+    ASSERT_TRUE( doc.is_alive() );
+    const char *location{};
+    ASSERT_SUCCESS( doc.current_location().get(location) );
+    ASSERT_TRUE( location == expected_location );
+    return true;
+  }
+
+  bool object_for_each_wrong_types() {
+    TEST_START();
+    for (const char *value : {"\"1\"", "-1", "1.5", "[1]", "{}", "null", "18446744073709551616"}) {
+      ASSERT_TRUE( for_each_reports<std::uint64_t>(value) );
+    }
+    for (const char *value : {"\"1\"", "1.5", "[1]", "{}", "null", "9223372036854775808"}) {
+      ASSERT_TRUE( for_each_reports<std::int64_t>(value) );
+    }
+    for (const char *value : {"\"1\"", "[1]", "{}", "null", "1e400"}) {
+      ASSERT_TRUE( for_each_reports<double>(value) );
+    }
+    for (const char *value : {"\"true\"", "[true]", "{\"a\":1}", "null", "1", "nalse", "tru"}) {
+      ASSERT_TRUE( for_each_reports<bool>(value) );
+    }
+    for (const char *value : {"1", "[\"a\"]", "{\"a\":1}", "null", "\"\\x\""}) {
+      ASSERT_TRUE( for_each_reports<std::string_view>(value) );
+    }
+    TEST_SUCCEED();
+  }
+
   // for_each() does not look past the last key that it needs.
   bool object_for_each_stops_early() {
     TEST_START();
@@ -500,6 +590,28 @@ namespace object_tests {
     ASSERT_FALSE( doc.is_alive() );
     TEST_SUCCEED();
   }
+
+#ifdef SIMDJSON_EXPERIMENTAL_ALLOW_INCOMPLETE_JSON
+  // The bytes behind an incomplete document are not part of it, even if they would complete it.
+  bool object_for_each_incomplete_json() {
+    TEST_START();
+    const std::string_view whole = R"({"x":1,"id":2,"y":3})";
+    const auto json = padded_string(whole);
+    // The input ends after a key, a colon, a value or a comma.
+    for (const std::string_view input : {R"({"x")", R"({"x":)", R"({"x":1)", R"({"x":1,)", R"({"x":1,"id")", R"({"x":1,"id":)", R"({"x":1,"id":2)"}) {
+      const padded_string_view cut(json.data(), input.size(), json.size() + SIMDJSON_PADDING);
+      ondemand::parser parser;
+      ondemand::document doc;
+      ondemand::object object;
+      int64_t id{}, y{};
+      ASSERT_SUCCESS( parser.iterate_allow_incomplete_json(cut).get(doc) );
+      ASSERT_SUCCESS( doc.get_object().get(object) );
+      ASSERT_ERROR( (object.for_each<"id", "y">(id, y)), INCOMPLETE_ARRAY_OR_OBJECT );
+      ASSERT_EQUAL( y, 0 );
+    }
+    TEST_SUCCEED();
+  }
+#endif // SIMDJSON_EXPERIMENTAL_ALLOW_INCOMPLETE_JSON
 
   // Exercises the variadic for_each forms using ONLY non-throwing operations
   // (direct variable binding via value::get, and error_code-returning lambdas),
@@ -1707,6 +1819,11 @@ namespace object_tests {
            object_for_each_stops_early() &&
            object_for_each_changed_index() &&
            object_for_each_nested_error() &&
+           object_for_each_targets_of_one_type() &&
+           object_for_each_wrong_types() &&
+#ifdef SIMDJSON_EXPERIMENTAL_ALLOW_INCOMPLETE_JSON
+           object_for_each_incomplete_json() &&
+#endif // SIMDJSON_EXPERIMENTAL_ALLOW_INCOMPLETE_JSON
            object_for_each_variadic_no_exceptions() &&
            key_selector_doc_bind_variables() &&
            key_selector_doc_matched_count() &&

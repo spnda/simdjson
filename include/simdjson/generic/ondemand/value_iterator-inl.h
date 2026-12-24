@@ -422,17 +422,43 @@ simdjson_warn_unused simdjson_inline simdjson_result<raw_json_string> value_iter
   return raw_json_string(key);
 }
 
-simdjson_inline std::size_t value_iterator::field_key_length(raw_json_string key) const noexcept {
+simdjson_inline std::size_t value_iterator::key_length(raw_json_string key, const uint8_t *colon) noexcept {
   // The closing quote sits just before the colon (only JSON whitespace may
   // intervene), so step back from the ':' to the closing quote to get the length.
   // In minified JSON this is a single back-step.
-  const char *q = reinterpret_cast<const char *>(_json_iter->peek(-1));
+  const char *q = reinterpret_cast<const char *>(colon);
   --q;
   while (simdjson_unlikely(*q != '"')) {
     --q;
   }
   return static_cast<std::size_t>(q - key.raw());
 }
+
+simdjson_inline bool value_iterator::can_look_ahead() const noexcept {
+#ifdef SIMDJSON_EXPERIMENTAL_ALLOW_INCOMPLETE_JSON
+  return !logger::LOG_ENABLED && !_json_iter->allow_incomplete_json();
+#else
+  return !logger::LOG_ENABLED;
+#endif // SIMDJSON_EXPERIMENTAL_ALLOW_INCOMPLETE_JSON
+}
+
+#if SIMDJSON_SUPPORTS_CONCEPTS
+template <typename T>
+simdjson_warn_unused simdjson_inline bool value_iterator::read_scalar(const uint8_t *json, T &target) noexcept {
+  static_assert(is_scalar_type<T>);
+  if constexpr (std::is_same_v<T, std::string_view>) {
+    return *json == '"' && raw_json_string(json + 1).unescape(json_iter(), false).get(target) == SUCCESS;
+  } else if constexpr (std::is_same_v<T, std::uint64_t>) {
+    return numberparsing::parse_unsigned(json).get(target) == SUCCESS;
+  } else if constexpr (std::is_same_v<T, std::int64_t>) {
+    return numberparsing::parse_integer(json).get(target) == SUCCESS;
+  } else if constexpr (std::is_same_v<T, double>) {
+    return numberparsing::parse_double(json).get(target) == SUCCESS;
+  } else {
+    return parse_bool(json).get(target) == SUCCESS;
+  }
+}
+#endif // SIMDJSON_SUPPORTS_CONCEPTS
 
 simdjson_warn_unused simdjson_inline error_code value_iterator::field_value() noexcept {
   assert_at_next();

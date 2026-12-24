@@ -78,6 +78,8 @@ public:
    * Skips the value of a field whose colon was just read.
    */
   simdjson_warn_unused simdjson_inline error_code skip_value(depth_t parent_depth) noexcept;
+  /** Tells whether a token that starts with c is a scalar value, if it is a value at all. */
+  static simdjson_inline bool is_scalar_start(uint8_t c) noexcept;
   /**
    * Skips what is left of a child that was entered or read in part: the iterator is past the
    * start of the child.

@@ -81,37 +81,231 @@ simdjson_inline simdjson_result<value> object::find_field(const std::string_view
 }
 
 #if SIMDJSON_SUPPORTS_CONCEPTS
+namespace key_selector_for_each_detail {
+
+// The handlers of a walk know the keys by the ids of the selector. They offer
+//
+//   scalar_ids               a bit for every id whose value read_scalar() can read
+//   read_scalar(id, json, it) reads a value in place, returns false if that fails
+//   handle(id, v)            passes any other value to its callback or target
+//   report(id, v)            returns the error of a value that read_scalar() could not read
+
+// One callback for all keys, which takes the index of the key and the value.
 template <typename Selector, typename Func>
-  requires key_selector_type<Selector> &&
-           std::is_invocable_v<Func&, std::size_t, value>
-simdjson_flatten simdjson_inline for_each_result object::for_each(Func&& on_match)
-    noexcept(std::is_nothrow_invocable_v<Func&, std::size_t, value>) {
-  // Single pass driven directly by the value_iterator, with the steps of
-  // find_field_raw() for each field + value(iter.child()). Compared to walking via
-  // object_iterator/field, this avoids constructing a simdjson_result<field> and
-  // a field (key + value) for every field -- and the development-check bookkeeping
-  // in object_iterator -- building a value only for the fields that actually match.
-  // We operate on a copy of the iterator, as object::begin() would.
+struct index_handler {
+  static constexpr std::uint64_t scalar_ids = 0;
+
+  Func &on_match;
+
+  simdjson_really_inline bool read_scalar(std::size_t, const uint8_t *, value_iterator &) const noexcept {
+    return false;
+  }
+
+  // Inlines the callback: it is called from this one place.
+  simdjson_flatten simdjson_inline error_code handle(std::size_t id, value v) const {
+    // The callback gets a temporary: it may take the index by reference and change it.
+    if constexpr (std::is_convertible_v<decltype(on_match(Selector::index_of(id), v)), error_code>) {
+      return on_match(Selector::index_of(id), v);
+    } else {
+      on_match(Selector::index_of(id), v);
+      return SUCCESS;
+    }
+  }
+
+  simdjson_really_inline error_code report(std::size_t, value) const noexcept {
+    return SUCCESS;
+  }
+};
+
+// One callback or target for each key. Targets of the same type share their code, and the id
+// selects the address: with one copy of the code for each key, a random order of the fields
+// makes the choice between the copies hard to predict.
+template <typename Selector, typename... Handlers>
+struct field_handlers {
+  static constexpr std::size_t N = sizeof...(Handlers);
+
+  template <std::size_t I>
+  using handler = std::tuple_element_t<I, std::tuple<std::remove_reference_t<Handlers>...>>;
+
+  // The bits of the ids need one word.
+  static constexpr bool has_id_bits = Selector::id_count <= 64;
+
+  static constexpr std::uint64_t id_bit(const std::size_t i) noexcept {
+    return std::uint64_t{1} << (Selector::id_of(i) % 64);
+  }
+
+  template <std::size_t I>
+  static constexpr bool is_scalar = has_id_bits && value_iterator::is_scalar_type<handler<I>>;
+
+  static constexpr std::uint64_t scalar_ids = []<std::size_t... J>(std::index_sequence<J...>) {
+    return ((is_scalar<J> ? id_bit(J) : 0) | ...);
+  }(std::make_index_sequence<N>{});
+
+  // Whether the code of handler I serves handler J as well.
+  template <std::size_t I, std::size_t J>
+  static constexpr bool serves = I == J ||
+      (has_id_bits && !std::is_invocable_v<handler<I>&, value> && std::is_same_v<handler<I>, handler<J>>);
+
+  // The ids that the code of handler I serves.
+  template <std::size_t I>
+  static constexpr std::uint64_t served_ids = []<std::size_t... J>(std::index_sequence<J...>) {
+    return ((serves<I, J> ? id_bit(J) : 0) | ...);
+  }(std::make_index_sequence<N>{});
+
+  // Whether the code of an earlier handler serves handler I.
+  template <std::size_t I>
+  static constexpr bool is_served = []<std::size_t... J>(std::index_sequence<J...>) {
+    return (serves<J, I> || ...);
+  }(std::make_index_sequence<I>{});
+
+  template <std::size_t I>
+  static constexpr bool is_shared = std::popcount(served_ids<I>) > 1;
+
+  static constexpr bool uses_targets = []<std::size_t... I>(std::index_sequence<I...>) {
+    return (is_shared<I> || ...);
+  }(std::make_index_sequence<N>{});
+
+  // The addresses of the targets that share their code, by id.
+  using target_table = std::array<void*, uses_targets ? Selector::id_count : 0>;
+
+  std::tuple<Handlers&&...> &handlers;
+  target_table &targets;
+
+  simdjson_really_inline field_handlers(std::tuple<Handlers&&...> &h, target_table &t) noexcept
+    : handlers(h), targets(t) {
+    set_targets(std::make_index_sequence<N>{});
+  }
+
+  template <std::size_t... I>
+  simdjson_really_inline void set_targets(std::index_sequence<I...>) noexcept {
+    (set_target<I>(), ...);
+  }
+
+  template <std::size_t I>
+  simdjson_really_inline void set_target() noexcept {
+    if constexpr (is_shared<I>) {
+      targets[Selector::id_of(I)] = std::addressof(std::get<I>(handlers));
+    }
+  }
+
+  template <std::size_t I>
+  static simdjson_really_inline bool serves_id(std::size_t id) noexcept {
+    if constexpr (is_shared<I>) {
+      return (served_ids<I> >> id) & 1;
+    } else {
+      constexpr std::size_t id_of_handler = Selector::id_of(I);
+      return id == id_of_handler;
+    }
+  }
+
+  template <std::size_t I>
+  simdjson_really_inline handler<I> &get(std::size_t id) const noexcept {
+    if constexpr (is_shared<I>) {
+      return *static_cast<handler<I>*>(targets[id]);
+    } else {
+      return std::get<I>(handlers);
+    }
+  }
+
+  template <std::size_t I = 0>
+  simdjson_really_inline bool read_scalar(std::size_t id, const uint8_t *json, value_iterator &it) const noexcept {
+    if constexpr (I == N) {
+      SIMDJSON_UNREACHABLE();
+      return false;
+    } else {
+      if constexpr (is_scalar<I> && !is_served<I>) {
+        if (serves_id<I>(id)) {
+          return it.read_scalar(json, get<I>(id));
+        }
+      }
+      return read_scalar<I + 1>(id, json, it);
+    }
+  }
+
+  template <std::size_t I = 0>
+  simdjson_really_inline error_code handle(std::size_t id, value v) const {
+    if constexpr (I == N) {
+      SIMDJSON_UNREACHABLE();
+      return SUCCESS;
+    } else {
+      if constexpr (!is_scalar<I> && !is_served<I>) {
+        if (serves_id<I>(id)) {
+          return call(get<I>(id), v);
+        }
+      }
+      return handle<I + 1>(id, v);
+    }
+  }
+
+  template <std::size_t I = 0>
+  simdjson_really_inline error_code report(std::size_t id, value v) const noexcept {
+    if constexpr (I == N) {
+      SIMDJSON_UNREACHABLE();
+      return SUCCESS;
+    } else {
+      if constexpr (is_scalar<I> && !is_served<I>) {
+        if (serves_id<I>(id)) {
+          return v.get(get<I>(id));
+        }
+      }
+      return report<I + 1>(id, v);
+    }
+  }
+
+  template <typename Handler>
+  static simdjson_really_inline error_code call(Handler &h, value v) {
+    if constexpr (!std::is_invocable_v<Handler&, value>) {
+      // A target: assign the value to it.
+      return v.get(h);
+    } else if constexpr (std::is_convertible_v<decltype(h(v)), error_code>) {
+      // Anything convertible to error_code (error_code, or a for_each_result from a nested
+      // for_each) has its error captured and propagated.
+      return h(v);
+    } else {
+      // A handler returning void runs for its side effects.
+      h(v);
+      return SUCCESS;
+    }
+  }
+};
+
+} // namespace key_selector_for_each_detail
+
+template <typename Selector, typename Handlers>
+simdjson_flatten simdjson_inline for_each_result object::walk_fields(const Handlers &handlers) {
 #if SIMDJSON_DEVELOPMENT_CHECKS
   // Mirror object::begin(): for_each must start at the beginning of the object,
   // not from some position left behind by a prior find_field on the same object.
   if (!iter.is_at_iterator_start()) { return {OUT_OF_ORDER_ITERATION, 0}; }
 #endif
+  // We operate on a copy of the iterator, as object::begin() would.
   value_iterator it = iter;
-  // Track the matched keys in a bitset of fixed size, one 64-bit word per 64 keys:
-  // the callback fires once per key, on its first occurrence, and we stop as soon
+  if (!it.is_open()) {
+    return {SUCCESS, 0};
+  }
+
+  // Track which keys have already matched, by their ids, in a bitset of fixed size (one 64-bit
+  // word per 64 ids): every key is handled once, on its first occurrence, and we stop as soon
   // as every key has matched.
-  constexpr std::size_t SEEN_WORDS = (Selector::size() + 63) / 64;
+  constexpr std::size_t SEEN_WORDS = (Selector::id_count + 63) / 64;
   std::array<std::uint64_t, SEEN_WORDS> seen{};
   constexpr std::array<std::uint64_t, SEEN_WORDS> ALL_SEEN = []() {
     std::array<std::uint64_t, SEEN_WORDS> words{};
     for (std::size_t i = 0; i < Selector::size(); ++i) {
-      words[i >> 6] |= std::uint64_t{1} << (i & 63);
+      const std::size_t id = Selector::id_of(i);
+      words[id / 64] |= std::uint64_t{1} << (id % 64);
     }
     return words;
   }();
+
+  // Compare the whole bitset only once the word of this key is full, so that a match does
+  // not read back every word.
+  const auto has_seen_all = [&](std::size_t id) simdjson_lambda_really_inline {
+    return seen[id / 64] == ALL_SEEN[id / 64] && seen == ALL_SEEN;
+  };
+
   // Counted from the bits only when the walk ends: a counter would be one more
-  // value that has to survive every call of the callback.
+  // value that has to survive every callback.
   const auto matched = [&seen]() noexcept {
     std::size_t count = 0;
     for (const std::uint64_t word : seen) {
@@ -119,106 +313,120 @@ simdjson_flatten simdjson_inline for_each_result object::for_each(Func&& on_matc
     }
     return count;
   };
-  while (it.is_open()) {
-    raw_json_string key;
-    error_code error;
-    if ((error = it.field_key_and_colon(key))) {
-      it.abandon();
-      return {error, matched()};
-    }
-    std::size_t idx;
-    if constexpr (Selector::is_length_free) {
-      // The raw bytes alone tell the keys apart (the closing quote bounds a key).
-      idx = Selector::match_raw(key);
-    } else {
-      // The other selectors also need the length, which the position of the colon
-      // gives without a forward SIMD scan.
-      idx = Selector::match_raw(key.raw(), it.field_key_length(key));
-    }
-    const std::size_t word = idx >> 6;
-    const std::uint64_t bit = std::uint64_t{1} << (idx & 63);
-    if (idx >= Selector::size() || (seen[word] & bit)) {
-      // Not one of the keys, or a repeated one: nobody has touched the value.
-      if ((error = it.skip_field_value()) || (error = it.has_next_field().error())) {
-        it.abandon();
-        return {error, matched()};
-      }
-      continue;
-    }
-    seen[word] |= bit;
-    value matched_value(it.child());
-    // The callback may return void or anything convertible to error_code
-    // (error_code itself, or a for_each_result from a nested for_each). When
-    // it yields an error_code, we stop at the first non-SUCCESS result and
-    // propagate it so the caller can surface value-parse errors (for example,
-    // a type mismatch on a matched field). A void-returning callback is
-    // responsible for handling its own errors.
-    if constexpr (std::is_convertible_v<decltype(on_match(idx, matched_value)), error_code>) {
-      // Unlike a parse error, a callback error does not abandon the
-      // iterator: the caller can go on with the parent of the object.
-      // The key whose callback failed does not count as matched.
-      if ((error = on_match(idx, matched_value))) {
-        return {error, matched() - 1};
-      }
-    } else {
-      on_match(idx, matched_value);
-    }
-    // Compare the whole bitset only once the word of this key is full, so that a match does not
-    // read back every word. The callback may have changed idx through a reference.
-    if (seen[word] == ALL_SEEN[word] && seen == ALL_SEEN) {
-      return {SUCCESS, Selector::size()};
-    }
-    // Mirror object_iterator::operator++'s safety rail: if the callback consumed
-    // the value and left the iterator closed or in error (e.g. a void callback
-    // that swallowed a fatal sub-iteration error), stop here rather than calling
-    // skip_child on a closed iterator.
-    if (!it.is_open()) { break; }
-    // Skip the value (a no-op if the callback consumed it) and step to the next
-    // field; has_next_field() ends the container on '}', which closes the loop.
-    if ((error = it.skip_field_child()) || (error = it.has_next_field().error())) {
-      it.abandon();
-      return {error, matched()};
-    }
-  }
-  return {SUCCESS, matched()};
-}
 
-namespace key_selector_for_each_detail {
+  // The position stays in a register while the values are scalars that are skipped or read in
+  // place. It is written back to the iterator for callbacks, arrays and objects, at the end and
+  // for errors, which are all left to the functions of the iterator.
+  json_iterator &tokens = it.json_iter();
+  const uint8_t *const json = tokens.token.buf;
+  token_position position = tokens.position();
+  const bool look_ahead = it.can_look_ahead();
+#if SIMDJSON_DEVELOPMENT_CHECKS
+  constexpr bool read_in_place = false; // the getters check that no string is read twice
+#else
+  const bool read_in_place = look_ahead;
+#endif // SIMDJSON_DEVELOPMENT_CHECKS
 
-// Dispatch a matched value to the I-th handler in the tuple (0-based). A handler
-// is either an invocable taking the value (void- or error_code-returning) or a
-// deserialization target, in which case we assign via value::get. We always
-// return error_code so the core (index, value) for_each can treat the adapter
-// uniformly.
-template <typename Tuple, std::size_t... Is>
-simdjson_really_inline error_code dispatch_value(
-    std::size_t idx, Tuple& handlers, value v, std::index_sequence<Is...>) {
-  error_code err = SUCCESS;
-  auto try_one = [&](auto Ic) simdjson_lambda_really_inline {
-    constexpr std::size_t I = decltype(Ic)::value;
-    if (idx == I) {
-      auto&& h = std::get<I>(handlers);
-      using H = std::remove_reference_t<decltype(h)>;
-      if constexpr (std::is_invocable_v<H&, value>) {
-        // A handler returning void runs for its side effects; one returning
-        // anything convertible to error_code (error_code, or a for_each_result
-        // from a nested for_each) has its error captured and propagated.
-        if constexpr (std::is_convertible_v<decltype(h(v)), error_code>) {
-          err = h(v);
-        } else {
-          h(v);
+  const auto enter_value = [&]() simdjson_lambda_really_inline {
+    tokens.token.set_position(position + 2);
+    tokens.descend_to(it.depth() + 1);
+  };
+
+  error_code error;
+  while (true) {
+    raw_json_string key(&json[*position] + 1);
+    if (simdjson_unlikely(!look_ahead || json[*position] != '"' || json[position[1]] != ':')) {
+      tokens.token.set_position(position);
+      if ((error = it.field_key_and_colon(key))) {
+        break;
+      }
+      tokens.ascend_to(it.depth());
+      position = tokens.position() - 2;
+    }
+
+    // Either the raw bytes alone tell the keys apart (the closing quote bounds a key), or the
+    // colon after the key gives its length to the hash, avoiding a forward SIMD scan.
+    std::size_t length = 0;
+    if constexpr (!Selector::is_length_free) {
+      length = value_iterator::key_length(key, &json[position[1]]);
+    }
+    const std::size_t id = Selector::match_id(key.raw(), length);
+
+    // A repeated key counts as not selected.
+    if (id < Selector::id_count && (seen[id / 64] & (std::uint64_t{1} << (id % 64))) == 0) {
+      seen[id / 64] |= std::uint64_t{1} << (id % 64);
+
+      const bool is_scalar = Handlers::scalar_ids != 0 && ((Handlers::scalar_ids >> (id % 64)) & 1);
+      if (is_scalar && simdjson_likely(read_in_place && handlers.read_scalar(id, &json[position[2]], it))) {
+        position += 3;
+        if (has_seen_all(id)) {
+          tokens.token.set_position(position);
+          return {SUCCESS, Selector::size()};
         }
       } else {
-        // Direct deserialization target: assign the matched value into it.
-        err = v.get(h);
+        enter_value();
+        value v(it.child());
+        // Unlike a parse error, the error of a handler does not abandon the iterator:
+        // the caller can go on with the parent of the object.
+        // The key whose handler failed does not count as matched.
+        error = is_scalar ? handlers.report(id, v) : handlers.handle(id, v);
+        if (error) {
+          return {error, matched() - 1};
+        }
+        if (has_seen_all(id)) {
+          return {SUCCESS, Selector::size()};
+        }
+        // Mirror object_iterator::operator++'s safety rail: if the callback consumed
+        // the value and left the iterator closed or in error (e.g. a void callback
+        // that swallowed a fatal sub-iteration error), stop here rather than calling
+        // skip_child on a closed iterator.
+        if (!it.is_open()) {
+          return {SUCCESS, matched()};
+        }
+        // Skip the value (a no-op if the callback consumed it).
+        if ((error = it.skip_field_child())) {
+          break;
+        }
+        position = tokens.position();
       }
+    } else if (simdjson_likely(look_ahead && json_iterator::is_scalar_start(json[position[2]]))) {
+      position += 3;
+    } else {
+      enter_value();
+      if ((error = it.skip_field_value())) {
+        break;
+      }
+      position = tokens.position();
     }
-  };
-  (try_one(std::integral_constant<std::size_t, Is>{}), ...);
-  return err;
+
+    if (simdjson_likely(look_ahead && json[*position] == ',')) {
+      ++position;
+    } else {
+      // has_next_field() ends the object on '}'.
+      tokens.token.set_position(position);
+      bool has_next;
+      if ((error = it.has_next_field().get(has_next))) {
+        break;
+      }
+      if (!has_next) {
+        return {SUCCESS, matched()};
+      }
+      position = tokens.position();
+    }
+  }
+
+  it.abandon();
+  return {error, matched()};
 }
 
-} // namespace key_selector_for_each_detail
+template <typename Selector, typename Func>
+  requires key_selector_type<Selector> &&
+           std::is_invocable_v<Func&, std::size_t, value>
+simdjson_flatten simdjson_inline for_each_result object::for_each(Func&& on_match)
+    noexcept(std::is_nothrow_invocable_v<Func&, std::size_t, value>) {
+  using handler = key_selector_for_each_detail::index_handler<Selector, std::remove_reference_t<Func>>;
+  return walk_fields<Selector>(handler{on_match});
+}
 
 template <typename Selector, typename... Handlers>
   requires key_selector_type<Selector> &&
@@ -226,17 +434,10 @@ template <typename Selector, typename... Handlers>
            (key_selector_for_each_detail::field_handler<Handlers> && ...)
 simdjson_flatten simdjson_inline for_each_result object::for_each(Handlers&&... on_match)
     noexcept(key_selector_for_each_detail::nothrow_field_handlers_v<Handlers...>) {
-  auto handlers = std::forward_as_tuple(std::forward<Handlers>(on_match)...);
-  // Reuse the single (index, value) implementation via a tiny adapter.
-  // The adapter is called once per *matched* key (very few); the hot path
-  // (iteration + match_raw + seen bitset) stays exactly the same. The adapter is
-  // forced inline so that Clang drops its body at once and still inlines the
-  // handlers it calls.
-  return this->template for_each<Selector>(
-      [&](std::size_t i, value v) simdjson_lambda_really_inline -> error_code {
-        return key_selector_for_each_detail::dispatch_value(
-            i, handlers, v, std::make_index_sequence<Selector::size()>{});
-      });
+  using field_handlers = key_selector_for_each_detail::field_handlers<Selector, Handlers...>;
+  std::tuple<Handlers&&...> handlers(std::forward<Handlers>(on_match)...);
+  simdjson_indeterminate typename field_handlers::target_table targets;
+  return walk_fields<Selector>(field_handlers(handlers, targets));
 }
 
 template <constevalutil::fixed_string... Keys, typename... Handlers>

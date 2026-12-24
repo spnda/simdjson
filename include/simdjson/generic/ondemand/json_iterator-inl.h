@@ -347,6 +347,10 @@ simdjson_warn_unused simdjson_inline error_code json_iterator::skip_child(depth_
   return skip_rest(parent_depth);
 }
 
+simdjson_inline bool json_iterator::is_scalar_start(uint8_t c) noexcept {
+  return value_start_class[c] == 0;
+}
+
 simdjson_warn_unused simdjson_inline error_code json_iterator::skip_value(depth_t parent_depth) noexcept {
   const uint8_t value_class = value_start_class[*return_current_and_advance()];
   if (value_class == 0) {

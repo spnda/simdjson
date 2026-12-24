@@ -175,10 +175,33 @@ public:
   simdjson_warn_unused simdjson_inline simdjson_result<raw_json_string> field_key() noexcept;
 
   /**
-   * The number of raw bytes of a key, from its first byte to the closing quote. Only valid
-   * right after field_key_and_colon() returned that key: it walks back from the colon.
+   * The length of a key, found backward from the colon after it.
    */
-  simdjson_inline std::size_t field_key_length(raw_json_string key) const noexcept;
+  static simdjson_inline std::size_t key_length(raw_json_string key, const uint8_t *colon) noexcept;
+
+  /**
+   * Whether tokens can be compared before it is known that they are inside the document. An
+   * incomplete document ends with a token behind its input, which may look like any other.
+   */
+  simdjson_inline bool can_look_ahead() const noexcept;
+
+#if SIMDJSON_SUPPORTS_CONCEPTS
+  /**
+   * Whether read_scalar() can read a T: its value is a single token.
+   */
+  template <typename T>
+  static constexpr bool is_scalar_type = std::is_same_v<T, std::uint64_t> || std::is_same_v<T, std::int64_t> ||
+      std::is_same_v<T, double> || std::is_same_v<T, bool> || std::is_same_v<T, std::string_view>;
+
+  /**
+   * Reads the scalar that starts at json, as the getters do, but without looking at or changing
+   * the position of the iterator.
+   *
+   * @return whether that worked. Otherwise, the getter for T reports the error.
+   */
+  template <typename T>
+  simdjson_warn_unused simdjson_inline bool read_scalar(const uint8_t *json, T &target) noexcept;
+#endif // SIMDJSON_SUPPORTS_CONCEPTS
 
   /**
    * Pass the : in the field and move to its value.
