@@ -127,8 +127,8 @@ simdjson_flatten simdjson_inline for_each_result object::for_each(Func&& on_matc
       return {error, matched()};
     }
     std::size_t idx;
-    if constexpr (Selector::window.ok) {
-      // A window selector matches the raw key without computing its length.
+    if constexpr (Selector::is_length_free) {
+      // The raw bytes alone tell the keys apart (the closing quote bounds a key).
       idx = Selector::match_raw(key);
     } else {
       // The other selectors also need the length, which the position of the colon

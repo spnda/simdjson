@@ -1,6 +1,8 @@
 #include "simdjson.h"
 #include "test_ondemand.h"
 
+#include <vector>
+
 using namespace simdjson;
 
 namespace object_tests {
@@ -1056,8 +1058,7 @@ namespace object_tests {
   }
 
   // Keys longer than the old 31-character limit (now up to 63) must match across
-  // every 16-byte block boundary, on both the window fast path and the perfect-
-  // hash path, and via both match_raw overloads.
+  // every 16-byte block boundary, via both match_raw overloads.
   bool key_selector_long_keys() {
     TEST_START();
     // Larger buffer than key_selector_matchers_agree's probe: a 63-char key plus
@@ -1075,8 +1076,7 @@ namespace object_tests {
       return true;
     };
 
-    // Distinct first bytes => a single aligned 8-bit window separates them: the
-    // window fast path with key lengths straddling the 16/32/48/63 boundaries.
+    // Key lengths straddling the 16/32/48/63 boundaries.
     using win_sel = ondemand::key_selector<
         "aaaaaaaaaaaaaaaa",                                                // 16
         "bbbbbbbbbbbbbbbbb",                                               // 17
@@ -1085,7 +1085,7 @@ namespace object_tests {
         "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",                              // 33
         "ffffffffffffffffffffffffffffffffffffffffffffffff",              // 48
         "ggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg">; // 63
-    static_assert(win_sel::window.ok, "expected the window fast path here");
+    static_assert(win_sel::is_length_free, "the first bytes tell these keys apart");
     static_assert(win_sel::max_key_len == 63, "expected a 63-char max key");
     const char* win_keys[] = {
         "aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbb",
@@ -1108,9 +1108,7 @@ namespace object_tests {
       if (!probe(win_sel{}, k, win_sel::size())) { return false; }
     }
 
-    // Same length (63), differing only at offsets 1-2: no 8-bit window separates
-    // them, so this exercises the perfect-hash path -- and its SIMD length scan
-    // and byte compare -- with long keys.
+    // Same length (63), differing only at offsets 1-2.
     using phf_sel = ondemand::key_selector<
         "k00aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "k01aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -1120,13 +1118,13 @@ namespace object_tests {
         "k05aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "k10aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "k11aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa">;
-    static_assert(!phf_sel::window.ok, "expected the perfect-hash path here");
+    static_assert(phf_sel::is_length_free, "the first bytes tell these keys apart");
     static_assert(phf_sel::max_key_len == 63, "expected a 63-char max key");
     for (std::size_t i = 0; i < phf_sel::size(); ++i) {
       ASSERT_EQUAL(phf_sel::key_at(i).size(), std::size_t(63));
       if (!probe(phf_sel{}, phf_sel::key_at(i), i)) { return false; }
     }
-    // Misses on the perfect-hash path: a key that matches the common suffix but
+    // Misses: a key that matches the common suffix but
     // has an unknown prefix ("k20..."), and a key sharing a 62-char prefix with
     // index 0 but differing in the final byte.
     if (!probe(phf_sel{}, "k20aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", phf_sel::size())) { return false; }
@@ -1167,15 +1165,15 @@ namespace object_tests {
     TEST_SUCCEED();
   }
 
-  // No window tells these anagrams apart, so for_each() needs the length of each key. Also
-  // covers white space before colons, skipped containers and a repeated key.
+  // No bytes at a fixed position tell these keys apart, so for_each() takes the length of a key from the
+  // position of its colon. Skips containers and a repeated key on the way.
   bool key_selector_length_for_each() {
     TEST_START();
-    using sel_t = ondemand::key_selector<"abc", "acb", "bac", "bca", "cab", "cba">;
-    static_assert(!sel_t::window.ok, "expected the path that needs the length of the key");
-    auto json = R"({"skipped" : {"abc": [1, {"cba": 2}]}, "abc"  : 3, "ab": 4, "abcd" : [5],
-      "abc": {"cba": 6}, "": 7, "cba"   :8, "bac":9})"_padded;
-    SUBTEST("for_each with anagrams", test_ondemand_doc(json, [&](auto doc_result) {
+    using sel_t = ondemand::key_selector<"id", "id_first", "id_other">;
+    static_assert(!sel_t::is_length_free, "expected the path that needs the length of the key");
+    auto json = R"({"skipped" : {"id": [1, {"id_first": 2}]}, "id"  : 3, "i": 4, "id_firs" : [5],
+      "id": {"id_first": 6}, "": 7, "id_other"   :8, "id_first":9})"_padded;
+    SUBTEST("for_each with keys that share a prefix", test_ondemand_doc(json, [&](auto doc_result) {
       ondemand::object object;
       ASSERT_SUCCESS( doc_result.get_object().get(object) );
       std::array<uint64_t, sel_t::size()> values{};
@@ -1185,8 +1183,8 @@ namespace object_tests {
       ASSERT_SUCCESS( result.error );
       ASSERT_EQUAL( result.matched_count, 3 );
       ASSERT_EQUAL( values[0], 3 );
-      ASSERT_EQUAL( values[2], 9 );
-      ASSERT_EQUAL( values[5], 8 );
+      ASSERT_EQUAL( values[1], 9 );
+      ASSERT_EQUAL( values[2], 8 );
       return true;
     }));
     TEST_SUCCEED();
@@ -1256,19 +1254,15 @@ namespace object_tests {
     TEST_SUCCEED();
   }
 
-  // Exercises the window fast path end-to-end (via object::for_each on real
-  // documents) with deliberate prefix/quote-boundary key sets. "jo"/"joe" tests
-  // that the closing-quote check inside the window candidate confirmation
-  // correctly distinguishes a short key from a longer one that shares its prefix
-  // (the window byte may point at the quote for the short key). "id"/"screen_name"
-  // exercises a simple offset-0 single-byte discriminator window. Verifies
-  // dispatch to the right index, matched_count, absent/short-circuit behavior,
-  // and that prefix misses do not spuriously match.
-  bool key_selector_window_prefix_quote_for_each() {
+  // Selectors that do not need the length of a key, end-to-end (via
+  // object::for_each on real documents). "jo"/"joe" tests that the closing quote
+  // tells a short key from a longer one that starts with it. Verifies dispatch to
+  // the right index, matched_count, absent/short-circuit behavior, and that
+  // prefix misses do not spuriously match.
+  bool key_selector_prefix_quote_for_each() {
     TEST_START();
-    // "jo" vs "joe": window + p[len] == '"' check is critical.
     using jo_sel = ondemand::key_selector<"jo", "joe">;
-    static_assert(jo_sel::window.ok, "expected window fast path for jo/joe");
+    static_assert(jo_sel::is_length_free, "the closing quote tells these keys apart");
 
     auto json_both = R"({ "jo": 10, "extra": 99, "joe": 20 })"_padded;
     SUBTEST("for_each jo/joe both present (prefix+quote boundary)", test_ondemand_doc(json_both, [&](auto doc_result) {
@@ -1289,7 +1283,7 @@ namespace object_tests {
     }));
 
     auto json_joe_only = R"({ "joe": 42, "joker": 7 })"_padded;
-    SUBTEST("for_each jo/joe (only longer; short prefix must not match via window)", test_ondemand_doc(json_joe_only, [&](auto doc_result) {
+    SUBTEST("for_each jo/joe (only longer; short prefix must not match)", test_ondemand_doc(json_joe_only, [&](auto doc_result) {
       ondemand::object obj;
       ASSERT_SUCCESS( doc_result.get(obj) );
       int jo_v = -1, joe_v = 0;
@@ -1305,11 +1299,10 @@ namespace object_tests {
       return true;
     }));
 
-    // Single-byte window at offset 0.
     using id_sel = ondemand::key_selector<"id", "screen_name">;
-    static_assert(id_sel::window.ok, "expected window for id/screen_name");
+    static_assert(id_sel::is_length_free, "the first bytes tell these keys apart");
     auto json_id = R"({ "id": 123, "screen_name": "lemire", "followers": 5 })"_padded;
-    SUBTEST("for_each id/screen_name (window, early stop, extra keys ignored)", test_ondemand_doc(json_id, [&](auto doc_result) {
+    SUBTEST("for_each id/screen_name (early stop, extra keys ignored)", test_ondemand_doc(json_id, [&](auto doc_result) {
       ondemand::object obj;
       ASSERT_SUCCESS( doc_result.get(obj) );
       uint64_t idv = 0;
@@ -1325,10 +1318,154 @@ namespace object_tests {
     TEST_SUCCEED();
   }
 
+  // Key I of a set in which every key differs from the others in another place.
+  template <std::size_t Length, std::size_t I>
+  static constexpr auto marked_key() {
+    char text[Length + 1]{};
+    for (std::size_t i = 0; i < Length; ++i) {
+      text[i] = i == I ? 'y' : 'n';
+    }
+    return constevalutil::fixed_string<Length + 1>(text);
+  }
+
+  template <std::size_t Length, std::size_t... Is>
+  static auto marked_selector(std::index_sequence<Is...>) -> ondemand::key_selector<marked_key<Length, Is>()...>;
+
+  template <std::size_t... Is>
+  static auto two_lengths_selector(std::index_sequence<Is...>)
+      -> ondemand::key_selector<marked_key<20, Is>()..., marked_key<21, Is>()...>;
+
+  // Compares match_raw with a search through all keys, for every key and for keys that differ from it a little.
+  template <typename Selector>
+  static bool selector_matches_search() {
+    auto probe = [](const std::string &key) -> bool {
+      std::size_t expected = Selector::size();
+      for (std::size_t i = 0; i < Selector::size(); ++i) {
+        if (Selector::key_at(i) == key) {
+          expected = i;
+        }
+      }
+
+      // Nothing before the key, and exactly the padding behind its closing quote.
+      std::vector<char> buffer(key.begin(), key.end());
+      buffer.push_back('"');
+      buffer.resize(buffer.size() + SIMDJSON_PADDING, char(0xFF));
+      const ondemand::raw_json_string raw(reinterpret_cast<const uint8_t *>(buffer.data()));
+      ASSERT_EQUAL(Selector::match_raw(raw), expected);
+      ASSERT_EQUAL(Selector::match_raw(buffer.data(), key.size()), expected);
+      return true;
+    };
+
+    // No key can match an empty row, because its hash belongs to another slot.
+    for (std::size_t row = 0; Selector::size() > 1 && row < Selector::table.hash.size(); ++row) {
+      const std::size_t slot = ondemand::key_selector_detail::slot_of(Selector::table.hash[row], Selector::plan.bits);
+      const bool is_empty = Selector::table.index[row] == Selector::size();
+      ASSERT_EQUAL(slot != row / Selector::plan.rows_per_slot, is_empty);
+    }
+
+    for (std::size_t i = 0; i < Selector::size(); ++i) {
+      const std::string key(Selector::key_at(i));
+      if (!probe(key) || !probe(key + 'n') || !probe(key + key) || !probe(key.substr(1)) ||
+          !probe(key.substr(0, key.size() - 1))) {
+        return false;
+      }
+      for (std::size_t c = 0; c < key.size(); ++c) {
+        std::string other = key;
+        other[c] = char(other[c] ^ 1);
+        if (!probe(other)) {
+          return false;
+        }
+      }
+    }
+    return probe("");
+  }
+
+  // Each form of the lookup: how many sections it needs, and whether their position depends on the key length.
+  bool key_selector_sections() {
+    TEST_START();
+    using one = ondemand::key_selector<"only">;
+    static_assert(one::is_length_free);
+    ASSERT_TRUE(selector_matches_search<one>());
+
+    using fixed = ondemand::key_selector<"name", "city">;
+    static_assert(!fixed::plan.by_length && fixed::plan.sections == 1);
+    ASSERT_TRUE(selector_matches_search<fixed>());
+
+    using by_length = ondemand::key_selector<"id", "id_first", "id_other">;
+    static_assert(by_length::plan.by_length && by_length::plan.sections == 1);
+    ASSERT_TRUE(selector_matches_search<by_length>());
+
+    using two = ondemand::key_selector<
+        "min_temperature_day", "min_temperature_eve", "max_temperature_day", "max_temperature_eve">;
+    static_assert(two::plan.sections == 2 && two::plan.rows_per_slot == 1);
+    ASSERT_TRUE(selector_matches_search<two>());
+
+    using four = decltype(marked_selector<16>(std::make_index_sequence<16>{}));
+    static_assert(four::plan.sections == 4 && four::plan.rows_per_slot == 1);
+    ASSERT_TRUE(selector_matches_search<four>());
+
+    // No four sections cover keys this long, so some keys share a slot.
+    using shared = decltype(marked_selector<24>(std::make_index_sequence<24>{}));
+    static_assert(shared::plan.rows_per_slot > 1);
+    ASSERT_TRUE(selector_matches_search<shared>());
+
+    // Keys of both lengths share slots, and the slots are nearly full.
+    using shared_two_lengths = decltype(two_lengths_selector(std::make_index_sequence<18>{}));
+    static_assert(shared_two_lengths::plan.rows_per_slot > 1);
+    ASSERT_TRUE(selector_matches_search<shared_two_lengths>());
+
+    using longest = ondemand::key_selector<
+        "ggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg",
+        "gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggga">;
+    ASSERT_TRUE(selector_matches_search<longest>());
+
+    using non_ascii = ondemand::key_selector<"stra\xC3\x9F" "e", "stra\xC3\x9F" "en", "gr\xC3\xB6\xC3\x9F" "e", "\xE5\x90\x8D">;
+    ASSERT_TRUE(selector_matches_search<non_ascii>());
+    TEST_SUCCEED();
+  }
+
+  bool key_selector_odd_keys() {
+    TEST_START();
+    using two = ondemand::key_selector<
+        "min_temperature_day", "min_temperature_eve", "max_temperature_day", "max_temperature_eve">;
+    static_assert(!two::is_length_free);
+    using single = ondemand::key_selector<"a">;
+    using pair = ondemand::key_selector<"a", "b">;
+    using fields = ondemand::key_selector<"name", "city">;
+
+    auto count = [](auto selector, const padded_string &json, std::size_t expected, uint64_t sum) -> bool {
+      return test_ondemand_doc(json, [&](auto doc_result) {
+        ondemand::object object;
+        ASSERT_SUCCESS( doc_result.get(object) );
+        uint64_t total = 0;
+        auto result = object.for_each<decltype(selector)>([&](std::size_t, ondemand::value v) -> simdjson::error_code {
+          uint64_t number{};
+          if (auto error = v.get(number)) {
+            return error;
+          }
+          total += number;
+          return SUCCESS;
+        });
+        ASSERT_SUCCESS( result.error );
+        ASSERT_EQUAL( result.matched_count, expected );
+        ASSERT_EQUAL( total, sum );
+        return true;
+      });
+    };
+
+    SUBTEST("spaces before the colon", count(two{}, R"({"min_temperature_eve"   : 5, "max_temperature_day"
+      : 6})"_padded, 2, 11));
+    // The length modulo 64 is that of a selected key.
+    SUBTEST("long key that starts with a selected key", count(two{}, padded_string(
+      "{\"min_temperature_day" + std::string(64, 'x') + "\": 5}"), 0, 0));
+    SUBTEST("shortest document, one key", count(single{}, R"({"a":1})"_padded, 1, 1));
+    SUBTEST("shortest document, two keys", count(pair{}, R"({"a":1})"_padded, 1, 1));
+    SUBTEST("empty and escaped keys", count(fields{}, R"({"":1,"n\u0061me":2,"\"name":3,"name\"":4,"city":5})"_padded, 1, 5));
+    TEST_SUCCEED();
+  }
+
   // key_selector::describe() returns a complete, compile-time-derived description
-  // of the matching algorithm. This checks the window-mode example used verbatim
-  // in doc/basics.md, that describe() is a constant expression, and the stable
-  // structural parts of the perfect-hash form.
+  // of the matching algorithm, and is a constant expression.
   bool key_selector_describe() {
     TEST_START();
     using fields = ondemand::key_selector<"name", "city">;
@@ -1337,72 +1474,9 @@ namespace object_tests {
     static_assert(!fields::describe().empty(),
                   "describe() must be usable at compile time");
 #endif
-    // The exact text shown in doc/basics.md (keys differ in their first byte, so a
-    // single 8-bit window at offset 0 distinguishes them).
-    const std::string expected =
-        "key_selector: 2 keys, max key length 4\n"
-        "keys:\n"
-        "  [0] \"name\" (length 4)\n"
-        "  [1] \"city\" (length 4)\n"
-        "algorithm: single 8-bit window\n"
-        "  step 1: read 2 bytes at offset 0, interpret them as a little-endian 16-bit value, shift right by 0 bits, and keep the low 8 bits\n"
-        "  step 2: map that byte through a 256-entry table to a key index (2 means no match):\n"
-        "    byte 99 ('c') -> key 1\n"
-        "    byte 110 ('n') -> key 0\n"
-        "  step 3: confirm the candidate by checking the closing quote sits at the key's length and comparing the key bytes\n";
-    ASSERT_EQUAL(fields::describe(), expected);
-
-    // gperf example from doc/basics.md: six anagrams of "abc" -- no character
-    // position is unique to a key, so no window works and a gperf-style perfect
-    // hash over two positions is used. The hash construction is deterministic, so
-    // the slots/h-values are checked verbatim (and match the documentation).
-    using anagrams = ondemand::key_selector<"abc","acb","bac","bca","cab","cba">;
-    static_assert(!anagrams::window.ok, "anagram example must use the perfect-hash path");
-    const std::string expected_gperf =
-        "key_selector: 6 keys, max key length 3\n"
-        "keys:\n"
-        "  [0] \"abc\" (length 3)\n"
-        "  [1] \"acb\" (length 3)\n"
-        "  [2] \"bac\" (length 3)\n"
-        "  [3] \"bca\" (length 3)\n"
-        "  [4] \"cab\" (length 3)\n"
-        "  [5] \"cba\" (length 3)\n"
-        "algorithm: gperf-style perfect hash over 2 character position(s)\n"
-        "  step 1: h = key length\n"
-        "  step 2: for each position below, add its association value for the key byte there (a position past the key's length contributes 0):\n"
-        "    position byte index 0\n"
-        "    position last character\n"
-        "  step 3: slot = h mod 8 (a power of two, applied as a bitmask)\n"
-        "  step 4: slot_to_key[slot] gives the candidate key index\n"
-        "  per-key derivation:\n"
-        "    \"abc\": h=9 slot=1\n"
-        "    \"acb\": h=6 slot=6\n"
-        "    \"bac\": h=10 slot=2\n"
-        "    \"bca\": h=4 slot=4\n"
-        "    \"cab\": h=8 slot=0\n"
-        "    \"cba\": h=5 slot=5\n"
-        "  occupied slots (slot -> key):\n"
-        "    slot 0 -> key 4 (\"cab\", length 3)\n"
-        "    slot 1 -> key 0 (\"abc\", length 3)\n"
-        "    slot 2 -> key 2 (\"bac\", length 3)\n"
-        "    slot 4 -> key 3 (\"bca\", length 3)\n"
-        "    slot 5 -> key 5 (\"cba\", length 3)\n"
-        "    slot 6 -> key 1 (\"acb\", length 3)\n"
-        "  confirm the candidate by checking the key length matches and comparing the key bytes\n";
-    ASSERT_EQUAL(anagrams::describe(), expected_gperf);
-
-    // A selector whose keys share their first byte cannot use a single window and
-    // falls back to a perfect hash. The exact slot numbers depend on the hash, so
-    // we check only the stable structural parts (and that every key is listed).
-    using big = ondemand::key_selector<"k00","k01","k02","k03","k04","k05",
-                                        "k06","k07","k08","k09","k10","k11">;
-    const std::string d = big::describe();
-    ASSERT_TRUE(d.find("key_selector: 12 keys, max key length 3\n") != std::string::npos);
-    ASSERT_TRUE(d.find("perfect hash") != std::string::npos);
-    ASSERT_TRUE(d.find("occupied slots (slot -> key):\n") != std::string::npos);
-    ASSERT_TRUE(d.find("confirm the candidate") != std::string::npos);
-    for (auto k : {"\"k00\"", "\"k05\"", "\"k11\""}) {
-      ASSERT_TRUE(d.find(k) != std::string::npos);
+    const std::string text = fields::describe();
+    for (const char *part : {"key_selector: 2 keys, max key length 4\n", "\"name\"", "\"city\""}) {
+      ASSERT_TRUE(text.find(part) != std::string::npos);
     }
     TEST_SUCCEED();
   }
@@ -1506,7 +1580,9 @@ namespace object_tests {
            key_selector_long_keys_for_each() &&
            key_selector_length_for_each() &&
            key_selector_many_keys_for_each() &&
-           key_selector_window_prefix_quote_for_each() &&
+           key_selector_prefix_quote_for_each() &&
+           key_selector_sections() &&
+           key_selector_odd_keys() &&
            key_selector_describe() &&
 #endif
 #if SIMDJSON_EXCEPTIONS && SIMDJSON_SUPPORTS_CONCEPTS
