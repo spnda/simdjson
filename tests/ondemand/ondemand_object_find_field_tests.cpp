@@ -987,7 +987,7 @@ namespace object_tests {
 #endif
 
 #if SIMDJSON_SUPPORTS_CONCEPTS
-  // The key_selector's matcher (match_raw, the perfect hash) must return the
+  // The key_selector's matcher (match_raw) must return the
   // right selector index for every key, including tricky cases: keys that are
   // prefixes of one another, keys that extend a real key, a long key, and misses.
   // This guards the prefix/length disambiguation against the hash.
@@ -1040,8 +1040,7 @@ namespace object_tests {
     for (auto k : {"j", "joey", "jp", "", "joel"}) {
       if (!probe(jo_sel{}, k, jo_sel::size())) { return false; }
     }
-    // The partial_tweets keys: no aligned byte separates them, but an unaligned
-    // 8-bit window does. Exercise the window fast path end to end.
+    // The keys of the partial_tweets benchmark.
     using tweet_sel = ondemand::key_selector<"created_at", "id", "text",
         "in_reply_to_status_id", "user", "retweet_count", "favorite_count">;
     const char* tweet_keys[] = {"created_at", "id", "text",
@@ -1414,6 +1413,10 @@ namespace object_tests {
     using one = ondemand::key_selector<"only">;
     static_assert(one::is_length_free);
     ASSERT_TRUE(selector_matches_search<one>());
+    ASSERT_TRUE(selector_matches_search<ondemand::key_selector<"a">>());
+    ASSERT_TRUE(selector_matches_search<decltype(marked_selector<15>(std::make_index_sequence<1>{}))>());
+    ASSERT_TRUE(selector_matches_search<decltype(marked_selector<16>(std::make_index_sequence<1>{}))>());
+    ASSERT_TRUE(selector_matches_search<decltype(marked_selector<63>(std::make_index_sequence<1>{}))>());
 
     using fixed = ondemand::key_selector<"name", "city">;
     static_assert(fixed::plan.length == length_use::none && fixed::plan.sections == 1);
@@ -1576,6 +1579,16 @@ namespace object_tests {
         "keys:\n"
         "  [0] \"only\" (length 4)\n"
         "compare the key and its closing quote with the only key\n");
+    using long_single = ondemand::key_selector<"only_one_long_key">;
+    ASSERT_EQUAL(long_single::describe(),
+        "key_selector: 1 keys, max key length 17\n"
+        "keys:\n"
+        "  [0] \"only_one_long_key\" (length 17)\n"
+        "step 1: read 4 bytes at offset 0 as a little-endian number\n"
+        "step 2: hash = number * 0x00000001 (32 bits)\n"
+        "step 3: the only row must hold the same hash:\n"
+        "  row 0: key 0, hash 0x796c6e6f\n"
+        "step 4: compare the key and its closing quote with the key of that row\n");
     using shared = decltype(marked_selector<24>(std::make_index_sequence<24>{}));
     const std::string text = shared::describe();
     ASSERT_TRUE(text.find("read 4 bytes at each of 4 offset(s)") != std::string::npos);

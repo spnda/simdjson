@@ -194,6 +194,8 @@ public:
   constexpr slot_plan run() noexcept {
     slot_plan plan{};
     if constexpr (N == 1) {
+      // The only row needs no bits of the hash. The multiplier drops the bytes behind a short key.
+      plan.multiplier = std::uint32_t{1} << (8 * (SECTION_SIZE - section_width(0)));
       return plan;
     }
 
@@ -759,7 +761,8 @@ inline SIMDJSON_CONSTEXPR_STRING void append_hex(std::string &s, const std::uint
  * A few bytes of a key are hashed into a row of a table. The row holds the
  * hash of its key, which rejects nearly every key that is not selected, and the
  * key itself, which is compared once. Which bytes and which hash is searched at
- * compile time. All tables are static constexpr, so the lookup fully inlines.
+ * compile time. In large sets of similar keys, a hash may select several rows.
+ * All tables are static constexpr, so the lookup fully inlines.
  *
  * Limitations:
  *   - Each key must be at most 63 characters long. Longer keys trigger a
@@ -793,6 +796,9 @@ struct key_selector {
   // Whether match_raw(raw_json_string) does not have to look for the end of the key.
   static constexpr bool is_length_free = plan.length == key_selector_detail::length_use::none;
 
+  // A single key that is compared in one step of 16 bytes: comparing its hash first would only add a branch.
+  static constexpr bool is_compared_directly = N == 1 && max_key_len < 16;
+
   static constexpr std::size_t size() noexcept { return N; }
 
   /**
@@ -801,7 +807,7 @@ struct key_selector {
    * closing quote). Returns the selector index in [0, N) on match, or N on miss.
    */
   static simdjson_really_inline std::size_t match_raw(const char *p, [[maybe_unused]] std::size_t len) noexcept {
-    if constexpr (N == 1) {
+    if constexpr (is_compared_directly) {
       return table.rows[0].matches(p) ? 0 : N;
     }
 
@@ -880,7 +886,7 @@ struct key_selector {
       key_selector_detail::append_uint(s, keys[i].size());
       s += ")\n";
     }
-    if constexpr (N == 1) {
+    if constexpr (is_compared_directly) {
       s += "compare the key and its closing quote with the only key\n";
       return s;
     }
@@ -907,9 +913,14 @@ struct key_selector {
       key_selector_detail::append_uint(s, 32 - plan.bits);
       s += ")";
     }
-    s += " (32 bits); its top ";
-    key_selector_detail::append_uint(s, plan.bits);
-    if constexpr (plan.rows_per_slot == 1) {
+    s += " (32 bits)";
+    if constexpr (plan.bits != 0) {
+      s += "; its top ";
+      key_selector_detail::append_uint(s, plan.bits);
+    }
+    if constexpr (plan.bits == 0) {
+      s += "\nstep 3: the only row must hold the same hash:\n";
+    } else if constexpr (plan.rows_per_slot == 1) {
       s += " bit(s) select a row\nstep 3: the row must hold the same hash:\n";
     } else {
       s += " bit(s) select the first of ";
