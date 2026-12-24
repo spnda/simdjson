@@ -427,7 +427,10 @@ simdjson_inline std::size_t value_iterator::field_key_length(raw_json_string key
   // intervene), so step back from the ':' to the closing quote to get the length.
   // In minified JSON this is a single back-step.
   const char *q = reinterpret_cast<const char *>(_json_iter->peek(-1));
-  do { --q; } while (*q != '"');
+  --q;
+  while (simdjson_unlikely(*q != '"')) {
+    --q;
+  }
   return static_cast<std::size_t>(q - key.raw());
 }
 
