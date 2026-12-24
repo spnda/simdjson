@@ -651,20 +651,6 @@ consteval bool may_be_absent() {
   return concepts::optional_type<typename [: std::meta::type_of(mem) :]> || has_default<mem>();
 }
 
-// True when every eligible field of T is required (none may be absent). In that
-// case presence can be checked with a single match count instead of a per-field
-// "seen" array.
-template <typename T>
-consteval bool all_eligible_fields_required() {
-  bool all_required = true;
-  template for (constexpr auto path : cached_eligible_fields<T>) {
-    if constexpr (may_be_absent<[: path :]::leaf>()) {
-      all_required = false;
-    }
-  }
-  return all_required;
-}
-
 // `key` as a constevalutil::fixed_string usable as an NTTP.
 template <const char *key>
 consteval auto key_fixed_string() {
@@ -780,6 +766,25 @@ simdjson_warn_unused simdjson_inline error_code deserialize_member(ValueT &field
   }
 }
 
+// What object::for_each gets for the field with the given field index: the member itself, unless its
+// annotations ask for more than reading the value into it.
+template <std::size_t FieldIndex, typename T>
+simdjson_inline decltype(auto) member_handler(T &out) noexcept {
+  using ondemand_value = SIMDJSON_IMPLEMENTATION::ondemand::value;
+  using field = [: cached_eligible_fields<T>[FieldIndex] :];
+  using M = std::remove_reference_t<decltype(field::get(out))>;
+  constexpr bool has_adapter =
+      simdjson::detail::annotation_of_template(field::leaf, ^^simdjson::detail::with_t) != std::meta::info{};
+  if constexpr (!has_adapter && !has_default<field::leaf>() && !std::is_invocable_v<M &, ondemand_value>
+                && simdjson::deserializable<M, ondemand_value>) {
+    return (field::get(out));
+  } else {
+    return [&out](ondemand_value field_value) simdjson_lambda_really_inline -> error_code {
+      return deserialize_member<field::leaf>(field_value, field::get(out));
+    };
+  }
+}
+
 // Deserialize the field with the given field index.
 template <typename T>
 simdjson_warn_unused simdjson_inline error_code deserialize_field_at(
@@ -810,6 +815,68 @@ simdjson_warn_unused simdjson_inline error_code on_missing_member(M &target) noe
   } else {
     (void)target;
     return NO_SUCH_FIELD;
+  }
+}
+
+// The number of fields of T that must be present.
+template <typename T>
+consteval std::size_t required_field_count() {
+  std::size_t count = 0;
+  template for (constexpr auto path : cached_eligible_fields<T>) {
+    if constexpr (!may_be_absent<[: path :]::leaf>()) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+// member_handler(), which also takes note of a field that may be absent.
+template <std::size_t FieldIndex, typename T, std::size_t N>
+simdjson_inline decltype(auto) noting_member_handler(T &out, std::array<bool, N> &seen_field) noexcept {
+  using field = [: cached_eligible_fields<T>[FieldIndex] :];
+  if constexpr (may_be_absent<field::leaf>()) {
+    return [&out, &seen_field](SIMDJSON_IMPLEMENTATION::ondemand::value field_value) simdjson_lambda_really_inline -> error_code {
+      seen_field[FieldIndex] = true;
+      return deserialize_member<field::leaf>(field_value, field::get(out));
+    };
+  } else {
+    return member_handler<FieldIndex>(out);
+  }
+}
+
+// Read all fields of T, each of which has a single key, in one walk over the object.
+template <typename T>
+simdjson_warn_unused simdjson_inline error_code deserialize_members(SIMDJSON_IMPLEMENTATION::ondemand::object &obj, T &out) noexcept(false) {
+  constexpr std::size_t FIELD_COUNT = cached_eligible_fields<T>.size();
+  std::array<bool, FIELD_COUNT> seen_field{};
+  const auto walk = [&]<std::size_t... I>(std::index_sequence<I...>) simdjson_lambda_really_inline {
+    return obj.template for_each<selector_for<T>>(noting_member_handler<I>(out, seen_field)...);
+  }(std::make_index_sequence<FIELD_COUNT>{});
+  if (walk.error) {
+    return walk.error;
+  }
+  if constexpr (required_field_count<T>() == FIELD_COUNT) {
+    return walk.matched_count == FIELD_COUNT ? SUCCESS : NO_SUCH_FIELD;
+  } else {
+    // The fields that must be present are counted, the others are known one by one.
+    std::size_t matched_count = walk.matched_count;
+    for (const bool seen : seen_field) {
+      matched_count -= seen;
+    }
+    if (matched_count != required_field_count<T>()) {
+      return NO_SUCH_FIELD;
+    }
+    std::size_t counter = 0;
+    template for (constexpr auto path : cached_eligible_fields<T>) {
+      using field = [: path :];
+      if constexpr (may_be_absent<field::leaf>()) {
+        if (!seen_field[counter]) {
+          SIMDJSON_TRY(on_missing_member<field::leaf>(field::get(out)));
+        }
+      }
+      ++counter;
+    }
+    return SUCCESS;
   }
 }
 
@@ -1122,30 +1189,12 @@ error_code tag_invoke(deserialize_tag, ValT &val, T &out) noexcept(false) {
     // accept.
     return key_selector_reflection_detail::deserialize_struct_scan<false>(obj, out);
   } else {
-  using selector = key_selector_reflection_detail::selector_for<T>;
-  if constexpr (key_selector_reflection_detail::all_eligible_fields_required<T>()
-                && !key_selector_reflection_detail::has_aliases<T>()) {
-    // Fast path: every member is required and has a single key. A single
-    // for_each pass parses each matched field; the returned match count then
-    // tells us whether every member was present (matched_count ==
-    // selector::size()) without a per-member "seen" array. A value-parse error
-    // (e.g. a type mismatch) is propagated by for_each.
-    auto walk = obj.template for_each<selector>(
-        [&](std::size_t matched_index, SIMDJSON_IMPLEMENTATION::ondemand::value field_value) -> error_code {
-      std::size_t counter = 0;
-      template for (constexpr auto path : key_selector_reflection_detail::cached_eligible_fields<T>) {
-        using field = [: path :];
-        if (matched_index == counter) { return key_selector_reflection_detail::deserialize_member<field::leaf>(field_value, field::get(out)); }
-        ++counter;
-      }
-      return SUCCESS;
-    });
-    if (walk.error) { return walk.error; }
-    // A missing required member shows up as a short match count and is reported as
-    // NO_SUCH_FIELD, mirroring the ordered obj[key] path.
-    if (walk.matched_count != selector::size()) { return NO_SUCH_FIELD; }
-    return SUCCESS;
+  if constexpr (!key_selector_reflection_detail::has_aliases<T>()) {
+    // A missing required member is reported as NO_SUCH_FIELD, mirroring the
+    // ordered obj[key] path.
+    return key_selector_reflection_detail::deserialize_members(obj, out);
   } else {
+    using selector = key_selector_reflection_detail::selector_for<T>;
     static constexpr auto key_fields = key_selector_reflection_detail::cached_accepted_key_fields<T>;
     std::array<bool, key_selector_reflection_detail::cached_eligible_fields<T>.size()> seen_field{};
     // Single pass over the object: each field whose key matches a member (or one

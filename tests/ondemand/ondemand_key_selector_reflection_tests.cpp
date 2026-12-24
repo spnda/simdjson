@@ -8,6 +8,7 @@
 #include "simdjson.h"
 #include <optional>
 #include <string>
+#include <vector>
 #include "test_ondemand.h"
 
 #if SIMDJSON_STATIC_REFLECTION
@@ -117,6 +118,153 @@ bool nested_out_of_order() {
   TEST_SUCCEED();
 }
 
+// Optional members between required ones, of types that for_each reads in place and others.
+struct Mixed {
+  uint64_t a = 0;
+  std::optional<uint64_t> b{};
+  double c = 0;
+  std::optional<std::string> d{};
+  std::vector<int64_t> e{};
+  uint64_t f = 0;
+};
+
+// Every combination of missing members: only the optional ones may be absent.
+bool mixed_missing_members() {
+  TEST_START();
+  const std::string_view fields[] = {R"("a":1)", R"("b":2)", R"("c":3.5)", R"("d":"four")", R"("e":[-5])", R"("f":6)"};
+  constexpr unsigned OPTIONAL_FIELDS = 0b001010;
+  for (unsigned present = 0; present < 64; ++present) {
+    // The unknown field and the repeated keys must neither count nor change a value.
+    std::string text = R"({"unknown":{"a":9})";
+    for (const int last : {5, 0}) {
+      for (int i = last; i >= 0 && i < 6; last == 5 ? --i : ++i) {
+        if ((present >> i) & 1) {
+          text += "," + std::string(last == 5 || i != 0 ? fields[i] : std::string_view(R"("a":"repeated")"));
+        }
+      }
+    }
+    const padded_string json(text + "}");
+    ondemand::parser parser;
+    ondemand::document doc;
+    ASSERT_SUCCESS(parser.iterate(json).get(doc));
+    Mixed m;
+    const simdjson::error_code error = doc.get(m);
+    if ((present | OPTIONAL_FIELDS) != 63) {
+      ASSERT_ERROR(error, NO_SUCH_FIELD);
+      continue;
+    }
+    ASSERT_SUCCESS(error);
+    ASSERT_EQUAL(m.a, 1);
+    ASSERT_EQUAL(m.c, 3.5);
+    ASSERT_EQUAL(m.e.size(), 1);
+    ASSERT_EQUAL(m.e[0], -5);
+    ASSERT_EQUAL(m.f, 6);
+    ASSERT_EQUAL(m.b.has_value(), (present >> 1) & 1);
+    ASSERT_EQUAL(m.b.value_or(2), 2);
+    ASSERT_EQUAL(m.d.has_value(), (present >> 3) & 1);
+    ASSERT_EQUAL(m.d.value_or("four"), "four");
+  }
+  TEST_SUCCEED();
+}
+
+// More members than one word has bits.
+struct Large {
+  uint64_t m0 = 0;
+  uint64_t m1 = 0;
+  uint64_t m2 = 0;
+  uint64_t m3 = 0;
+  uint64_t m4 = 0;
+  uint64_t m5 = 0;
+  uint64_t m6 = 0;
+  uint64_t m7 = 0;
+  uint64_t m8 = 0;
+  uint64_t m9 = 0;
+  uint64_t m10 = 0;
+  uint64_t m11 = 0;
+  uint64_t m12 = 0;
+  uint64_t m13 = 0;
+  uint64_t m14 = 0;
+  uint64_t m15 = 0;
+  uint64_t m16 = 0;
+  uint64_t m17 = 0;
+  uint64_t m18 = 0;
+  uint64_t m19 = 0;
+  uint64_t m20 = 0;
+  uint64_t m21 = 0;
+  uint64_t m22 = 0;
+  uint64_t m23 = 0;
+  uint64_t m24 = 0;
+  uint64_t m25 = 0;
+  uint64_t m26 = 0;
+  uint64_t m27 = 0;
+  uint64_t m28 = 0;
+  uint64_t m29 = 0;
+  uint64_t m30 = 0;
+  uint64_t m31 = 0;
+  uint64_t m32 = 0;
+  uint64_t m33 = 0;
+  uint64_t m34 = 0;
+  uint64_t m35 = 0;
+  uint64_t m36 = 0;
+  uint64_t m37 = 0;
+  uint64_t m38 = 0;
+  uint64_t m39 = 0;
+  uint64_t m40 = 0;
+  uint64_t m41 = 0;
+  uint64_t m42 = 0;
+  uint64_t m43 = 0;
+  uint64_t m44 = 0;
+  uint64_t m45 = 0;
+  uint64_t m46 = 0;
+  uint64_t m47 = 0;
+  uint64_t m48 = 0;
+  uint64_t m49 = 0;
+  uint64_t m50 = 0;
+  uint64_t m51 = 0;
+  uint64_t m52 = 0;
+  uint64_t m53 = 0;
+  uint64_t m54 = 0;
+  uint64_t m55 = 0;
+  uint64_t m56 = 0;
+  uint64_t m57 = 0;
+  uint64_t m58 = 0;
+  uint64_t m59 = 0;
+  uint64_t m60 = 0;
+  uint64_t m61 = 0;
+  uint64_t m62 = 0;
+  uint64_t m63 = 0;
+  uint64_t m64 = 0;
+  uint64_t m65 = 0;
+  uint64_t m66 = 0;
+  uint64_t m67 = 0;
+  uint64_t m68 = 0;
+  uint64_t m69 = 0;
+  std::optional<uint64_t> last{};
+};
+
+bool more_than_64_members() {
+  TEST_START();
+  std::string text = "{";
+  for (int i = 69; i >= 0; --i) {
+    text += "\"m" + std::to_string(i) + "\":" + std::to_string(i + 1) + ",";
+  }
+  const padded_string json(text + "\"last\":71}");
+  const padded_string incomplete(text.substr(0, text.size() - std::string_view("\"m0\":1,").size()) + "\"last\":71}");
+  ondemand::parser parser;
+  ondemand::document doc;
+  ASSERT_SUCCESS(parser.iterate(json).get(doc));
+  Large large;
+  ASSERT_SUCCESS(doc.get(large));
+  ASSERT_EQUAL(large.m0, 1);
+  ASSERT_EQUAL(large.m35, 36);
+  ASSERT_EQUAL(large.m69, 70);
+  ASSERT_EQUAL(large.last.value_or(0), 71);
+
+  ASSERT_SUCCESS(parser.iterate(incomplete).get(doc));
+  ASSERT_ERROR(doc.get(large), NO_SUCH_FIELD);
+  TEST_SUCCEED();
+}
+
 bool optional_missing() {
   TEST_START();
   // "location" is absent: the optional member must be left empty, not error.
@@ -199,6 +347,8 @@ bool run() {
   return flat_out_of_order() &&
          nested_out_of_order() &&
          optional_missing() &&
+         mixed_missing_members() &&
+         more_than_64_members() &&
          medium_member_name_uses_selector() &&
          long_member_name_falls_back() &&
          forbidden_key_chars_fall_back() &&
