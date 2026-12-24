@@ -160,7 +160,8 @@ simdjson_really_inline std::uint32_t load_section(const char *p) noexcept {
  * slots, and at the latest one slot holds them all.
  *
  * Compilers limit the work of a constant evaluation, and each operator[] of std::array counts as a function call. That
- * is why the data of the search is in plain arrays.
+ * is why the data of the search is in plain arrays. Visual Studio runs out of memory when large arrays are cleared again
+ * and again, so that only the part of an array that the key set needs is cleared.
  */
 template <std::size_t N>
 class plan_search {
@@ -196,19 +197,22 @@ public:
       return plan;
     }
 
+    read_sections();
     if (use_fixed_offset(plan)) {
       return plan;
     }
 
     plan = slot_plan{};
     plan.length = length_use::added;
-    if (use_fixed_offset(plan)) {
+    if (groups > 1 && use_fixed_offset(plan)) {
       return plan;
     }
 
     plan = slot_plan{};
     plan.length = length_use::table;
-    read_sections();
+    for (std::uint32_t &number : numbers) {
+      number = 0;
+    }
     std::size_t sharing = N;
     for (std::size_t sections = 1; sections <= MAX_SECTIONS && sharing > 1; ++sections) {
       plan.sections = std::uint8_t(sections);
@@ -234,11 +238,18 @@ private:
   std::uint32_t numbers[N]{};           // the combined sections of each key, in order
   std::uint32_t offsets[N]{};           // of each group, as in an entry
   std::size_t slots_tested{0};          // by place, for the current size of the table
+  std::uint8_t filled[1024]{};          // by place, the keys in each slot
+  std::uint8_t own[1024]{};             // by place_group, the keys of the group in each slot before it moves
 
   // Only bytes that belong to the shortest key or its closing quote are known for every key.
   constexpr std::size_t section_width(const std::size_t offset) const noexcept {
     const std::size_t left = shortest + 1 - offset;
     return left < SECTION_SIZE ? left : SECTION_SIZE;
+  }
+
+  // The bits of a section that only depend on such bytes.
+  constexpr std::uint32_t known_bits(const std::size_t offset) const noexcept {
+    return ~std::uint32_t{0} >> (8 * (SECTION_SIZE - section_width(offset)));
   }
 
   struct distinct_numbers {
@@ -250,23 +261,25 @@ private:
   class number_counter {
   public:
     constexpr std::size_t add(const std::uint32_t number) noexcept {
-      std::size_t place = (number * 0x9E3779B1U) >> 23;
+      std::size_t place = (number * 0x9E3779B1U) >> (33 - std::bit_width(CAPACITY));
       while (uses[place] != 0 && values[place] != number) {
-        place = (place + 1) % 512;
+        place = (place + 1) % CAPACITY;
       }
       values[place] = number;
       return ++uses[place];
     }
 
   private:
-    std::uint16_t uses[512]{};
-    std::uint32_t values[512]{};
+    static constexpr std::size_t CAPACITY = std::bit_ceil(2 * N);
+
+    std::uint16_t uses[CAPACITY]{};
+    std::uint32_t values[CAPACITY]{};
   };
 
   // One section at the same place in every key.
   constexpr bool use_fixed_offset(slot_plan &plan) noexcept {
     for (std::size_t offset = 0; offset <= shortest && offset + SECTION_SIZE <= MAX_READ; ++offset) {
-      const std::size_t width = section_width(offset);
+      const std::uint32_t known = known_bits(offset);
       number_counter counter{};
       std::size_t i = 0;
       for (; i < N; ++i) {
@@ -275,14 +288,14 @@ private:
           counter = number_counter{};
         }
 
-        numbers[i] = section_of(keys[order[i]], offset, width);
+        numbers[i] = section[offset][i] & known;
         if (counter.add(numbers[i]) != 1) {
           break;
         }
       }
       if (i == N) {
         plan.fixed_offset = std::uint32_t(offset);
-        return place(plan, 1, SECTION_SIZE - width);
+        return place(plan, 1, SECTION_SIZE - section_width(offset));
       }
     }
     return false;
@@ -294,14 +307,15 @@ private:
     return inside < MAX_READ - SECTION_SIZE + 1 ? inside : MAX_READ - SECTION_SIZE + 1;
   }
 
+  // Reads each key once, from its closing quote to its start. The bytes behind the quote are zeros.
   constexpr void read_sections() noexcept {
-    const std::size_t width = section_width(0);
     for (std::size_t i = 0; i < N; ++i) {
-      numbers[i] = 0;
       const std::string_view key = keys[order[i]];
-      const std::size_t count = offset_count(key.size());
-      for (std::size_t offset = 0; offset < count; ++offset) {
-        section[offset][i] = section_of(key, offset, width);
+      std::uint32_t bytes = '"';
+      section[key.size()][i] = bytes;
+      for (std::size_t offset = key.size(); offset-- > 0;) {
+        bytes = (bytes << 8) | static_cast<unsigned char>(key[offset]);
+        section[offset][i] = bytes;
       }
     }
   }
@@ -321,7 +335,7 @@ private:
     const std::size_t first = group_begin[group];
     const std::size_t last = group_begin[group + 1];
     const std::size_t count = offset_count(keys[order[first]].size());
-    const std::uint32_t known = ~std::uint32_t{0} >> (8 * (SECTION_SIZE - section_width(0)));
+    const std::uint32_t known = known_bits(0);
 
     // The best section to add to those chosen before.
     std::size_t best_offset = 0;
@@ -329,7 +343,8 @@ private:
     for (std::size_t offset = 0; offset < count && best.sharing != 1; ++offset) {
       number_counter counter{};
       distinct_numbers result{0, 0};
-      for (std::size_t i = first; i < last; ++i) {
+      // An offset is given up as soon as it cannot be better than the best one.
+      for (std::size_t i = first; i < last && result.count + (last - i) > best.count; ++i) {
         const std::size_t uses = counter.add((numbers[i] * SECTION_FACTOR + section[offset][i]) & known);
         result.count += uses == 1;
         result.sharing = uses > result.sharing ? uses : result.sharing;
@@ -337,26 +352,6 @@ private:
       if (result.count > best.count) {
         best = result;
         best_offset = offset;
-      }
-    }
-
-    // The best single section is not always part of a pair that tells all keys apart.
-    if (sections == 2 && best.sharing != 1) {
-      for (std::size_t pair = 0; pair < count * count; ++pair) {
-        const std::uint32_t *const a = section[pair / count];
-        const std::uint32_t *const b = section[pair % count];
-        number_counter counter{};
-        std::size_t i = first;
-        while (i < last && counter.add((a[i] * SECTION_FACTOR + b[i]) & known) == 1) {
-          ++i;
-        }
-        if (i == last) {
-          offsets[group] = std::uint32_t((pair / count) | ((pair % count) << OFFSET_BITS));
-          for (i = first; i < last; ++i) {
-            numbers[i] = (a[i] * SECTION_FACTOR + b[i]) & known;
-          }
-          return 1;
-        }
       }
     }
 
@@ -412,11 +407,14 @@ private:
       plan.bits = std::uint8_t(bits);
       slots_tested = 0;
       std::uint64_t state = 1;
-      for (std::size_t attempt = 0; attempt < 256 && slots_tested < 16384; ++attempt) {
+      for (std::size_t attempt = 0; attempt < 256 && slots_tested < 4096; ++attempt) {
         plan.multiplier = next_multiplier(state, attempt, unknown_bytes);
-        std::uint8_t used[1024]{};
+        for (std::size_t slot = 0; slot < (std::size_t{1} << bits); ++slot) {
+          filled[slot] = 0;
+        }
+
         std::size_t placed = 0;
-        while (placed < group_count && place_group(plan, placed, used)) {
+        while (placed < group_count && place_group(plan, placed)) {
           ++placed;
         }
         if (placed == group_count) {
@@ -427,7 +425,7 @@ private:
     return false;
   }
 
-  constexpr bool place_group(slot_plan &plan, const std::size_t group, std::uint8_t (&used)[1024]) noexcept {
+  constexpr bool place_group(slot_plan &plan, const std::size_t group) noexcept {
     const bool by_length = plan.length == length_use::table;
     const std::size_t first = by_length ? group_begin[group] : 0;
     const std::size_t last = by_length ? group_begin[group + 1] : N;
@@ -436,7 +434,10 @@ private:
 
     // Keys of a group that share a slot do so wherever the group moves.
     std::size_t slot[N]{};
-    std::uint8_t own[1024]{};
+    for (std::size_t i = 0; i < (std::size_t{1} << plan.bits); ++i) {
+      own[i] = 0;
+    }
+
     for (std::size_t i = first; i < last; ++i) {
       ++slots_tested;
       const std::uint32_t added =
@@ -453,14 +454,14 @@ private:
       bool fits = true;
       for (std::size_t i = first; i < last && fits; ++i) {
         ++slots_tested;
-        fits = used[(slot[i] + move) % slots] + own[slot[i]] <= rows;
+        fits = std::size_t{filled[(slot[i] + move) % slots]} + own[slot[i]] <= rows;
       }
       if (!fits) {
         continue;
       }
 
       for (std::size_t i = first; i < last; ++i) {
-        ++used[(slot[i] + move) % slots];
+        ++filled[(slot[i] + move) % slots];
       }
       if (by_length) {
         plan.entry[keys[order[first]].size()] = std::uint32_t(move << (32 - plan.bits)) | offsets_entry;
