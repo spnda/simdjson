@@ -93,12 +93,22 @@ static constexpr std::uint32_t SECTION_FACTOR = 8;
 static constexpr std::size_t MAX_READ = 64;
 static_assert(SIMDJSON_PADDING >= MAX_READ, "key_selector reads up to 64 bytes from the start of a key");
 
+// What the lookup needs the length of a key for.
+enum class length_use : std::uint8_t {
+  none,  // nothing: the section at fixed_offset tells all keys apart
+  added, // keys with the same section at fixed_offset have different lengths, and the length moves the slot
+  table, // the entry of the length holds the offsets of the sections, and what moves the slot
+};
+
 /**
  * How the bytes of a key become a row of the table. The sections of a key are combined into one number:
  *
- *   hash = number * multiplier + entry
+ *   hash = number * multiplier                             (length_use::none)
+ *   hash = number * multiplier + (length << (32 - bits))   (length_use::added)
+ *   hash = number * multiplier + entry[length]             (length_use::table)
  *
- * The top bits of the hash are the slot, and a slot is one or more rows.
+ * The top bits of the hash are the slot, and a slot is one or more rows. A lookup that adds the length reads the bytes
+ * of the key without waiting for the length, and needs no entry.
  */
 struct slot_plan {
   std::uint32_t multiplier{1};
@@ -106,8 +116,8 @@ struct slot_plan {
   std::uint8_t bits{0}; // of the hash that are the slot
   std::uint8_t sections{1};
   std::uint16_t rows_per_slot{1};
-  // Whether the offsets depend on the key length. Without that there is one section, at fixed_offset, and no entry.
-  bool by_length{false};
+  // Without a table there is one section, at fixed_offset, and no entry.
+  length_use length{length_use::none};
   // By key length, in cache lines of 16 lengths.
   alignas(64) std::array<std::uint32_t, 64> entry{};
 };
@@ -118,6 +128,11 @@ constexpr std::size_t offset_of(const std::uint32_t entry, const std::size_t sec
 
 constexpr std::size_t slot_of(const std::uint32_t hash, const std::size_t bits) noexcept {
   return bits == 0 ? 0 : std::size_t{hash >> (32 - bits)};
+}
+
+// What moves the slot with length_use::added.
+constexpr std::uint32_t length_in_hash(const std::size_t length, const std::size_t bits) noexcept {
+  return std::uint32_t(length) << (32 - bits);
 }
 
 // The first `width` bytes from `offset` of a key and its closing quote, as a little-endian number.
@@ -186,7 +201,13 @@ public:
     }
 
     plan = slot_plan{};
-    plan.by_length = true;
+    plan.length = length_use::added;
+    if (use_fixed_offset(plan)) {
+      return plan;
+    }
+
+    plan = slot_plan{};
+    plan.length = length_use::table;
     read_sections();
     std::size_t sharing = N;
     for (std::size_t sections = 1; sections <= MAX_SECTIONS && sharing > 1; ++sections) {
@@ -249,6 +270,11 @@ private:
       number_counter counter{};
       std::size_t i = 0;
       for (; i < N; ++i) {
+        // Keys of one length follow each other. When the length is added, only they must have different numbers.
+        if (plan.length == length_use::added && i != 0 && keys[order[i]].size() != keys[order[i - 1]].size()) {
+          counter = number_counter{};
+        }
+
         numbers[i] = section_of(keys[order[i]], offset, width);
         if (counter.add(numbers[i]) != 1) {
           break;
@@ -375,8 +401,10 @@ private:
   // Finds a multiplier, and an entry for each group, that put no more than rows_per_slot keys into any slot. A larger
   // table is tried after a limited effort: when many keys nearly fill a table, each attempt takes long and most fail.
   constexpr bool place(slot_plan &plan, const std::size_t group_count, const std::size_t unknown_bytes) noexcept {
-    const std::size_t largest = plan.by_length ? group_begin[1] : N;
-    for (std::size_t bits = 1; bits <= 10; ++bits) {
+    const std::size_t largest = plan.length == length_use::table ? group_begin[1] : N;
+    // The hashes are read for every key. Without the entries they must not take more space than the entries would.
+    const std::size_t most_bits = plan.length == length_use::added ? std::bit_width(plan.entry.size() - 1) : 10;
+    for (std::size_t bits = 1; bits <= most_bits; ++bits) {
       if (!worth_trying(largest, bits, plan.rows_per_slot)) {
         continue;
       }
@@ -400,9 +428,10 @@ private:
   }
 
   constexpr bool place_group(slot_plan &plan, const std::size_t group, std::uint8_t (&used)[1024]) noexcept {
-    const std::size_t first = plan.by_length ? group_begin[group] : 0;
-    const std::size_t last = plan.by_length ? group_begin[group + 1] : N;
-    const std::uint32_t offsets_entry = plan.by_length ? offsets[group] : 0;
+    const bool by_length = plan.length == length_use::table;
+    const std::size_t first = by_length ? group_begin[group] : 0;
+    const std::size_t last = by_length ? group_begin[group + 1] : N;
+    const std::uint32_t offsets_entry = by_length ? offsets[group] : 0;
     const std::size_t rows = plan.rows_per_slot;
 
     // Keys of a group that share a slot do so wherever the group moves.
@@ -410,7 +439,9 @@ private:
     std::uint8_t own[1024]{};
     for (std::size_t i = first; i < last; ++i) {
       ++slots_tested;
-      slot[i] = slot_of(numbers[i] * plan.multiplier + offsets_entry, plan.bits);
+      const std::uint32_t added =
+          plan.length == length_use::added ? length_in_hash(keys[order[i]].size(), plan.bits) : offsets_entry;
+      slot[i] = slot_of(numbers[i] * plan.multiplier + added, plan.bits);
       if (++own[slot[i]] > rows) {
         return false;
       }
@@ -418,7 +449,7 @@ private:
 
     const std::size_t slots = std::size_t{1} << plan.bits;
     const std::size_t step = plan.bits > MAX_MOVE_BITS ? std::size_t{1} << (plan.bits - MAX_MOVE_BITS) : 1;
-    for (std::size_t move = 0; move < (plan.by_length ? slots : 1); move += step) {
+    for (std::size_t move = 0; move < (by_length ? slots : 1); move += step) {
       bool fits = true;
       for (std::size_t i = first; i < last && fits; ++i) {
         ++slots_tested;
@@ -431,7 +462,7 @@ private:
       for (std::size_t i = first; i < last; ++i) {
         ++used[(slot[i] + move) % slots];
       }
-      if (plan.by_length) {
+      if (by_length) {
         plan.entry[keys[order[first]].size()] = std::uint32_t(move << (32 - plan.bits)) | offsets_entry;
       }
       return true;
@@ -584,6 +615,7 @@ make_table(const std::array<std::string_view, N> &keys, const slot_plan &plan) n
     shortest = key.size() < shortest ? key.size() : shortest;
   }
 
+  const bool by_length = plan.length == length_use::table;
   key_table<N, Rows, MaxKeyLen> table{};
   for (std::size_t row = 0; row < Rows; ++row) {
     table.index[row] = std::uint8_t(N);
@@ -595,14 +627,16 @@ make_table(const std::array<std::string_view, N> &keys, const slot_plan &plan) n
   }
 
   for (std::size_t k = 0; k < N; ++k) {
-    const std::uint32_t entry = plan.by_length ? plan.entry[keys[k].size()] : 0;
+    const std::uint32_t entry = by_length ? plan.entry[keys[k].size()] : 0;
     std::uint32_t number = 0;
     for (std::size_t s = 0; s < plan.sections; ++s) {
-      const std::size_t offset = plan.by_length ? offset_of(entry, s) : plan.fixed_offset;
-      const std::size_t known = shortest + 1 - (plan.by_length ? 0 : offset);
+      const std::size_t offset = by_length ? offset_of(entry, s) : plan.fixed_offset;
+      const std::size_t known = shortest + 1 - (by_length ? 0 : offset);
       number = number * SECTION_FACTOR + section_of(keys[k], offset, known < SECTION_SIZE ? known : SECTION_SIZE);
     }
-    const std::uint32_t hash = number * plan.multiplier + entry;
+    const std::uint32_t added =
+        plan.length == length_use::added ? length_in_hash(keys[k].size(), plan.bits) : entry;
+    const std::uint32_t hash = number * plan.multiplier + added;
 
     // Equal keys have the same slot, so it is enough to compare a key with those in its slot.
     std::size_t row = slot_of(hash, plan.bits) * plan.rows_per_slot;
@@ -756,7 +790,7 @@ struct key_selector {
   static_assert(table.complete, "key_selector lost a key. This is a bug in simdjson");
 
   // Whether match_raw(raw_json_string) does not have to look for the end of the key.
-  static constexpr bool is_length_free = !plan.by_length;
+  static constexpr bool is_length_free = plan.length == key_selector_detail::length_use::none;
 
   static constexpr std::size_t size() noexcept { return N; }
 
@@ -771,16 +805,19 @@ struct key_selector {
     }
 
     std::uint32_t hash = 0;
-    if constexpr (plan.by_length) {
+    if constexpr (plan.length == key_selector_detail::length_use::table) {
       const std::uint32_t entry = plan.entry[len % plan.entry.size()];
-      std::uint32_t number = key_selector_detail::load_section(p + key_selector_detail::offset_of(entry, 0));
-      for (std::size_t s = 1; s < plan.sections; ++s) {
-        const char *section = p + key_selector_detail::offset_of(entry, s);
-        number = number * key_selector_detail::SECTION_FACTOR + key_selector_detail::load_section(section);
+      std::uint32_t number = 0;
+      for (std::size_t s = 0; s < plan.sections; ++s) {
+        const std::size_t offset = key_selector_detail::offset_of(entry, s);
+        number = number * key_selector_detail::SECTION_FACTOR + key_selector_detail::load_section(p + offset);
       }
       hash = number * plan.multiplier + entry;
     } else {
       hash = key_selector_detail::load_section(p + plan.fixed_offset) * plan.multiplier;
+      if constexpr (plan.length == key_selector_detail::length_use::added) {
+        hash += key_selector_detail::length_in_hash(len, plan.bits);
+      }
     }
 
     std::size_t row = key_selector_detail::slot_of(hash, plan.bits) * plan.rows_per_slot;
@@ -847,7 +884,7 @@ struct key_selector {
       return s;
     }
 
-    if constexpr (plan.by_length) {
+    if constexpr (plan.length == key_selector_detail::length_use::table) {
       s += "step 1: read 4 bytes at each of ";
       key_selector_detail::append_uint(s, plan.sections);
       s += " offset(s) as little-endian numbers and combine them, number = number * 8 + next:\n";
@@ -862,7 +899,13 @@ struct key_selector {
 
     s += "step 2: hash = number * ";
     key_selector_detail::append_hex(s, plan.multiplier);
-    s += plan.by_length ? " + entry" : "";
+    if constexpr (plan.length == key_selector_detail::length_use::table) {
+      s += " + entry";
+    } else if constexpr (plan.length == key_selector_detail::length_use::added) {
+      s += " + (key length << ";
+      key_selector_detail::append_uint(s, 32 - plan.bits);
+      s += ")";
+    }
     s += " (32 bits); its top ";
     key_selector_detail::append_uint(s, plan.bits);
     if constexpr (plan.rows_per_slot == 1) {

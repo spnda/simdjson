@@ -1335,9 +1335,29 @@ namespace object_tests {
   static auto two_lengths_selector(std::index_sequence<Is...>)
       -> ondemand::key_selector<marked_key<20, Is>()..., marked_key<21, Is>()...>;
 
+  // A key of four characters, or the same with a suffix.
+  template <std::size_t Length, std::size_t I>
+  static consteval auto suffixed_key() {
+    char text[Length + 1] = {};
+    constexpr std::string_view longest = "name_id";
+    for (std::size_t i = 0; i < Length; ++i) {
+      text[i] = i == 0 ? char('A' + I) : longest[i];
+    }
+    return constevalutil::fixed_string<Length + 1>(text);
+  }
+
+  template <std::size_t... Is>
+  static auto suffixed_selector(std::index_sequence<Is...>)
+      -> ondemand::key_selector<suffixed_key<4, Is>()..., suffixed_key<7, Is>()...>;
+
   // Compares match_raw with a search through all keys, for every key and for keys that differ from it a little.
   template <typename Selector>
   static bool selector_matches_search() {
+    using length_use = ondemand::key_selector_detail::length_use;
+    static_assert(Selector::is_length_free == (Selector::plan.length == length_use::none));
+    // The hashes are read for every key, so they must not take more space than the table by length that they replace.
+    static_assert(Selector::plan.length != length_use::added || sizeof(Selector::table.hash) <= sizeof(Selector::plan.entry));
+
     auto probe = [](const std::string &key) -> bool {
       std::size_t expected = Selector::size();
       for (std::size_t i = 0; i < Selector::size(); ++i) {
@@ -1387,19 +1407,43 @@ namespace object_tests {
     return (selector_matches_search<decltype(marked_selector<Lengths>(std::make_index_sequence<3>{}))>() && ...);
   }
 
-  // Each form of the lookup: how many sections it needs, and whether their position depends on the key length.
+  // Each form of the lookup: how many sections it needs, and what it needs the key length for.
   bool key_selector_sections() {
     TEST_START();
+    using length_use = ondemand::key_selector_detail::length_use;
     using one = ondemand::key_selector<"only">;
     static_assert(one::is_length_free);
     ASSERT_TRUE(selector_matches_search<one>());
 
     using fixed = ondemand::key_selector<"name", "city">;
-    static_assert(!fixed::plan.by_length && fixed::plan.sections == 1);
+    static_assert(fixed::plan.length == length_use::none && fixed::plan.sections == 1);
     ASSERT_TRUE(selector_matches_search<fixed>());
 
+    // The keys start with the same bytes, but have different lengths.
+    using added = ondemand::key_selector<"id", "id_first", "id_second">;
+    static_assert(added::plan.length == length_use::added && added::plan.sections == 1);
+    ASSERT_TRUE(selector_matches_search<added>());
+
+    // Lengths that differ by 8 and 16 need more than 8 or 16 rows.
+    using added_far_apart = ondemand::key_selector<"data", "data_set_one", "data_set_one_or_more">;
+    static_assert(added_far_apart::plan.length == length_use::added && added_far_apart::plan.bits == 5);
+    ASSERT_TRUE(selector_matches_search<added_far_apart>());
+
+    // Only the keys of one length must have different sections, which they have from offset 2.
+    using added_at_offset = ondemand::key_selector<"node_a", "node_b", "node_a_long", "node_a_longer">;
+    static_assert(added_at_offset::plan.length == length_use::added && added_at_offset::plan.fixed_offset == 2);
+    ASSERT_TRUE(selector_matches_search<added_at_offset>());
+
+    // With more keys the added length would need too many rows.
+    using few_suffixed = decltype(suffixed_selector(std::make_index_sequence<8>{}));
+    static_assert(few_suffixed::plan.length == length_use::added);
+    ASSERT_TRUE(selector_matches_search<few_suffixed>());
+    using many_suffixed = decltype(suffixed_selector(std::make_index_sequence<18>{}));
+    static_assert(many_suffixed::plan.length == length_use::table);
+    ASSERT_TRUE(selector_matches_search<many_suffixed>());
+
     using by_length = ondemand::key_selector<"id", "id_first", "id_other">;
-    static_assert(by_length::plan.by_length && by_length::plan.sections == 1);
+    static_assert(by_length::plan.length == length_use::table && by_length::plan.sections == 1);
     ASSERT_TRUE(selector_matches_search<by_length>());
 
     using two = ondemand::key_selector<
@@ -1522,6 +1566,10 @@ namespace object_tests {
         "step 4: compare the key and its closing quote with the key of that row\n");
 
     // The numbers of other selectors follow from the search, so only the form is checked.
+    using added = ondemand::key_selector<"id", "id_first", "id_second">;
+    const std::string added_text = added::describe();
+    ASSERT_TRUE(added_text.find("step 1: read 4 bytes at offset 0 as a little-endian number\n") != std::string::npos);
+    ASSERT_TRUE(added_text.find(" + (key length << " + std::to_string(32 - added::plan.bits) + ") (32 bits); its top ") != std::string::npos);
     using single = ondemand::key_selector<"only">;
     ASSERT_EQUAL(single::describe(),
         "key_selector: 1 keys, max key length 4\n"

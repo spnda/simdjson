@@ -2809,9 +2809,10 @@ step 3: the row must hold the same hash:
 step 4: compare the key and its closing quote with the key of that row
 ```
 
-When no four bytes at a fixed offset tell all keys apart, the offset depends on the
-length of the key. If the keys of one length differ in places that are far apart, the
-matcher reads up to four such groups of bytes and combines them:
+When no four bytes at a fixed offset tell all keys apart, but the keys that share them
+have different lengths, the length of the key is added to the hash. Otherwise, the
+offset depends on the length of the key. If the keys of one length differ in places
+that are far apart, the matcher reads up to four such groups of bytes and combines them:
 
 ```cpp
 using fields = ondemand::key_selector<"min_temperature_day", "min_temperature_eve",
