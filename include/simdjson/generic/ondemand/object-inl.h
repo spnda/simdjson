@@ -12,6 +12,7 @@
 #include "simdjson/jsonpathutil.h"
 #include <utility>
 #if SIMDJSON_SUPPORTS_CONCEPTS
+#include <bit> // std::popcount for the number of matched keys in for_each
 #include <tuple> // std::forward_as_tuple/get for the variadic for_each adapter
 #endif
 #if SIMDJSON_STATIC_REFLECTION
@@ -97,18 +98,33 @@ simdjson_flatten simdjson_inline for_each_result object::for_each(Func&& on_matc
   if (!iter.is_at_iterator_start()) { return {OUT_OF_ORDER_ITERATION, 0}; }
 #endif
   value_iterator it = iter;
-  std::size_t matched = 0;
   // Track the matched keys in a bitset of fixed size, one 64-bit word per 64 keys:
   // the callback fires once per key, on its first occurrence, and we stop as soon
   // as every key has matched.
   constexpr std::size_t SEEN_WORDS = (Selector::size() + 63) / 64;
   std::array<std::uint64_t, SEEN_WORDS> seen{};
+  constexpr std::array<std::uint64_t, SEEN_WORDS> ALL_SEEN = []() {
+    std::array<std::uint64_t, SEEN_WORDS> words{};
+    for (std::size_t i = 0; i < Selector::size(); ++i) {
+      words[i >> 6] |= std::uint64_t{1} << (i & 63);
+    }
+    return words;
+  }();
+  // Counted from the bits only when the walk ends: a counter would be one more
+  // value that has to survive every call of the callback.
+  const auto matched = [&seen]() noexcept {
+    std::size_t count = 0;
+    for (const std::uint64_t word : seen) {
+      count += std::size_t(std::popcount(word));
+    }
+    return count;
+  };
   while (it.is_open()) {
     raw_json_string key;
     error_code error;
     if ((error = it.field_key_and_colon(key))) {
       it.abandon();
-      return {error, matched};
+      return {error, matched()};
     }
     std::size_t idx;
     if constexpr (Selector::window.ok) {
@@ -125,7 +141,7 @@ simdjson_flatten simdjson_inline for_each_result object::for_each(Func&& on_matc
       // Not one of the keys, or a repeated one: nobody has touched the value.
       if ((error = it.skip_field_value()) || (error = it.has_next_field().error())) {
         it.abandon();
-        return {error, matched};
+        return {error, matched()};
       }
       continue;
     }
@@ -140,11 +156,18 @@ simdjson_flatten simdjson_inline for_each_result object::for_each(Func&& on_matc
     if constexpr (std::is_convertible_v<decltype(on_match(idx, matched_value)), error_code>) {
       // Unlike a parse error, a callback error does not abandon the
       // iterator: the caller can go on with the parent of the object.
-      if ((error = on_match(idx, matched_value))) { return {error, matched}; }
+      // The key whose callback failed does not count as matched.
+      if ((error = on_match(idx, matched_value))) {
+        return {error, matched() - 1};
+      }
     } else {
       on_match(idx, matched_value);
     }
-    if (++matched >= Selector::size()) { break; }
+    // Compare the whole bitset only once the word of this key is full, so that a match does not
+    // read back every word. The callback may have changed idx through a reference.
+    if (seen[word] == ALL_SEEN[word] && seen == ALL_SEEN) {
+      return {SUCCESS, Selector::size()};
+    }
     // Mirror object_iterator::operator++'s safety rail: if the callback consumed
     // the value and left the iterator closed or in error (e.g. a void callback
     // that swallowed a fatal sub-iteration error), stop here rather than calling
@@ -154,10 +177,10 @@ simdjson_flatten simdjson_inline for_each_result object::for_each(Func&& on_matc
     // field; has_next_field() ends the container on '}', which closes the loop.
     if ((error = it.skip_field_child()) || (error = it.has_next_field().error())) {
       it.abandon();
-      return {error, matched};
+      return {error, matched()};
     }
   }
-  return {SUCCESS, matched};
+  return {SUCCESS, matched()};
 }
 
 namespace key_selector_for_each_detail {

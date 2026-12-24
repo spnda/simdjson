@@ -476,6 +476,7 @@ namespace object_tests {
       ASSERT_TRUE( ran_name );
       ASSERT_TRUE( ran_age );
       ASSERT_FALSE( ran_city );
+      ASSERT_EQUAL( error.matched_count, 1u ); // the failing key is not counted
       return true;
     }));
 
@@ -1079,6 +1080,51 @@ namespace object_tests {
     TEST_SUCCEED();
   }
 
+  // More than 64 keys, so that the matched keys take more than one word.
+  bool key_selector_many_keys_for_each() {
+    TEST_START();
+    using sel_t = ondemand::key_selector<
+      "aA", "aB", "aC", "aD", "aE", "aF", "aG", "aH", "bA", "bB",
+      "bC", "bD", "bE", "bF", "bG", "bH", "cA", "cB", "cC", "cD",
+      "cE", "cF", "cG", "cH", "dA", "dB", "dC", "dD", "dE", "dF",
+      "dG", "dH", "eA", "eB", "eC", "eD", "eE", "eF", "eG", "eH",
+      "fA", "fB", "fC", "fD", "fE", "fF", "fG", "fH", "gA", "gB",
+      "gC", "gD", "gE", "gF", "gG", "gH", "hA", "hB", "hC", "hD",
+      "hE", "hF", "hG", "hH", "iA">;
+    // Every key in reverse order, the last and the first one twice, then another field.
+    std::string json = "{";
+    for (size_t i = sel_t::size(); i-- > 0;) {
+      const std::string field = "\"" + std::string(sel_t::key_at(i)) + "\":" + std::to_string(i) + ",";
+      json += i == sel_t::size() - 1 ? field + field : field;
+    }
+    json += "\"aA\":0,\"zz\":1}";
+    const padded_string padded(json);
+    ondemand::parser parser;
+    ondemand::document doc;
+    ondemand::object object;
+    std::array<size_t, sel_t::size()> calls{};
+    ASSERT_SUCCESS( parser.iterate(padded).get(doc) );
+    ASSERT_SUCCESS( doc.get_object().get(object) );
+    auto all = object.for_each<sel_t>([&](std::size_t index, ondemand::value) {
+      calls[index]++;
+    });
+    ASSERT_SUCCESS( all.error );
+    ASSERT_EQUAL( all.matched_count, sel_t::size() );
+    for (size_t count : calls) {
+      ASSERT_EQUAL( count, 1 );
+    }
+
+    // The key whose callback fails does not count.
+    ASSERT_SUCCESS( parser.iterate(padded).get(doc) );
+    ASSERT_SUCCESS( doc.get_object().get(object) );
+    auto failed = object.for_each<sel_t>([&](std::size_t index, ondemand::value) -> simdjson::error_code {
+      return index == 0 ? INCORRECT_TYPE : SUCCESS;
+    });
+    ASSERT_ERROR( failed.error, INCORRECT_TYPE );
+    ASSERT_EQUAL( failed.matched_count, sel_t::size() - 1 );
+    TEST_SUCCEED();
+  }
+
   // Exercises the window fast path end-to-end (via object::for_each on real
   // documents) with deliberate prefix/quote-boundary key sets. "jo"/"joe" tests
   // that the closing-quote check inside the window candidate confirmation
@@ -1324,6 +1370,7 @@ namespace object_tests {
            key_selector_long_keys() &&
            key_selector_long_keys_for_each() &&
            key_selector_length_for_each() &&
+           key_selector_many_keys_for_each() &&
            key_selector_window_prefix_quote_for_each() &&
            key_selector_describe() &&
 #endif

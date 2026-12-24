@@ -19,6 +19,9 @@
 #include "simdjson/jsonpathutil.h"
 #include "simdjson/annotations.h"
 
+#if SIMDJSON_SUPPORTS_CONCEPTS
+#include <bit>
+#endif
 #include <type_traits>
 
 #endif // SIMDJSON_GENERIC_ONDEMAND_DEPENDENCIES_H
