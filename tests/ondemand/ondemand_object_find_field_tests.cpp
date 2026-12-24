@@ -1474,10 +1474,51 @@ namespace object_tests {
     static_assert(!fields::describe().empty(),
                   "describe() must be usable at compile time");
 #endif
-    const std::string text = fields::describe();
-    for (const char *part : {"key_selector: 2 keys, max key length 4\n", "\"name\"", "\"city\""}) {
-      ASSERT_TRUE(text.find(part) != std::string::npos);
-    }
+    // The exact text shown in doc/basics.md.
+    ASSERT_EQUAL(fields::describe(),
+        "key_selector: 2 keys, max key length 4\n"
+        "keys:\n"
+        "  [0] \"name\" (length 4)\n"
+        "  [1] \"city\" (length 4)\n"
+        "step 1: read 4 bytes at offset 0 as a little-endian number\n"
+        "step 2: hash = number * 0x00005cc1 (32 bits); its top 1 bit(s) select a row\n"
+        "step 3: the row must hold the same hash:\n"
+        "  row 0: key 1, hash 0x66a307a3\n"
+        "  row 1: key 0, hash 0xc679fbee\n"
+        "step 4: compare the key and its closing quote with the key of that row\n");
+
+    // The second example of doc/basics.md: an offset for each key length, and two sections.
+    using sensors = ondemand::key_selector<
+        "min_temperature_day", "min_temperature_eve", "max_temperature_day", "max_temperature_eve">;
+    ASSERT_EQUAL(sensors::describe(),
+        "key_selector: 4 keys, max key length 19\n"
+        "keys:\n"
+        "  [0] \"min_temperature_day\" (length 19)\n"
+        "  [1] \"min_temperature_eve\" (length 19)\n"
+        "  [2] \"max_temperature_day\" (length 19)\n"
+        "  [3] \"max_temperature_eve\" (length 19)\n"
+        "step 1: read 4 bytes at each of 2 offset(s) as little-endian numbers and combine them, number = number * 8 + next:\n"
+        "  key length 19: offsets 0 13, entry 0x00000340\n"
+        "step 2: hash = number * 0x00003da8 + entry (32 bits); its top 2 bit(s) select a row\n"
+        "step 3: the row must hold the same hash:\n"
+        "  row 0: key 0, hash 0x16680450\n"
+        "  row 1: key 2, hash 0x4b7e0450\n"
+        "  row 2: key 1, hash 0xbe680450\n"
+        "  row 3: key 3, hash 0xf37e0450\n"
+        "step 4: compare the key and its closing quote with the key of that row\n");
+
+    // The numbers of other selectors follow from the search, so only the form is checked.
+    using single = ondemand::key_selector<"only">;
+    ASSERT_EQUAL(single::describe(),
+        "key_selector: 1 keys, max key length 4\n"
+        "keys:\n"
+        "  [0] \"only\" (length 4)\n"
+        "compare the key and its closing quote with the only key\n");
+    using shared = decltype(marked_selector<24>(std::make_index_sequence<24>{}));
+    const std::string text = shared::describe();
+    ASSERT_TRUE(text.find("read 4 bytes at each of 4 offset(s)") != std::string::npos);
+    ASSERT_TRUE(text.find("bit(s) select the first of " + std::to_string(shared::plan.rows_per_slot) + " rows\n") != std::string::npos);
+    ASSERT_TRUE(text.find("step 3: one of the rows must hold the same hash:\n") != std::string::npos);
     TEST_SUCCEED();
   }
 #endif

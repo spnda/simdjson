@@ -655,6 +655,13 @@ inline SIMDJSON_CONSTEXPR_STRING void append_uint(std::string &s, std::size_t v)
   s.push_back(char('0' + v % 10));
 }
 
+inline SIMDJSON_CONSTEXPR_STRING void append_hex(std::string &s, const std::uint32_t v) {
+  s += "0x";
+  for (int shift = 28; shift >= 0; shift -= 4) {
+    s.push_back("0123456789abcdef"[(v >> shift) & 0xF]);
+  }
+}
+
 } // namespace key_selector_detail
 
 /**
@@ -673,8 +680,8 @@ inline SIMDJSON_CONSTEXPR_STRING void append_uint(std::string &s, std::size_t v)
  *   - Each key must be at most 63 characters long. Longer keys trigger a
  *     compile-time error.
  *   - The number of keys should be moderate. The hard limit is 255 keys;
- *     compilation time grows with the number of keys, and more than about a
- *     hundred keys can exceed what a compiler evaluates by default.
+ *     compilation time grows with the number of keys, so prefer a few dozen at
+ *     most per selector.
  *   - Keys must be distinct, non-empty, and free of backslash, double-quote and
  *     null bytes (matching is done against the raw, unescaped JSON key bytes).
  */
@@ -785,7 +792,72 @@ struct key_selector {
       key_selector_detail::append_uint(s, keys[i].size());
       s += ")\n";
     }
+    if constexpr (N == 1) {
+      s += "compare the key and its closing quote with the only key\n";
+      return s;
+    }
+
+    if constexpr (plan.by_length) {
+      s += "step 1: read 4 bytes at each of ";
+      key_selector_detail::append_uint(s, plan.sections);
+      s += " offset(s) as little-endian numbers and combine them, number = number * 8 + next:\n";
+      for (std::size_t length = 1; length <= max_key_len; ++length) {
+        append_offsets(s, length);
+      }
+    } else {
+      s += "step 1: read 4 bytes at offset ";
+      key_selector_detail::append_uint(s, plan.fixed_offset);
+      s += " as a little-endian number\n";
+    }
+
+    s += "step 2: hash = number * ";
+    key_selector_detail::append_hex(s, plan.multiplier);
+    s += plan.by_length ? " + entry" : "";
+    s += " (32 bits); its top ";
+    key_selector_detail::append_uint(s, plan.bits);
+    if constexpr (plan.rows_per_slot == 1) {
+      s += " bit(s) select a row\nstep 3: the row must hold the same hash:\n";
+    } else {
+      s += " bit(s) select the first of ";
+      key_selector_detail::append_uint(s, plan.rows_per_slot);
+      s += " rows\nstep 3: one of the rows must hold the same hash:\n";
+    }
+    for (std::size_t row = 0; row < table.index.size(); ++row) {
+      if (table.index[row] != N) {
+        s += "  row ";
+        key_selector_detail::append_uint(s, row);
+        s += ": key ";
+        key_selector_detail::append_uint(s, table.index[row]);
+        s += ", hash ";
+        key_selector_detail::append_hex(s, table.hash[row]);
+        s += "\n";
+      }
+    }
+    s += "step 4: compare the key and its closing quote with the key of that row\n";
     return s;
+  }
+
+private:
+  // The line of describe() for the keys of one length, if there are any.
+  static SIMDJSON_CONSTEXPR_STRING void append_offsets(std::string &s, const std::size_t length) {
+    bool used = false;
+    for (const std::string_view key : keys) {
+      used = used || key.size() == length;
+    }
+    if (!used) {
+      return;
+    }
+
+    s += "  key length ";
+    key_selector_detail::append_uint(s, length);
+    s += ": offsets";
+    for (std::size_t i = 0; i < plan.sections; ++i) {
+      s += " ";
+      key_selector_detail::append_uint(s, key_selector_detail::offset_of(plan.entry[length], i));
+    }
+    s += ", entry ";
+    key_selector_detail::append_hex(s, plan.entry[length]);
+    s += "\n";
   }
 };
 

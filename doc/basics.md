@@ -2048,7 +2048,7 @@ The `simdjson::from` construction is EXPERIMENTAL and subject to changes.
 By default, reflective deserialization (`doc.get<T>()` / `simdjson::from`) builds
 a compile-time [key selector](#key-selectors) from the struct's members and walks
 each object **once** with `object::for_each`, classifying every key through a
-perfect hash regardless of its position. This deserializes structs correctly even
+hash function found at compile time, regardless of its position. This deserializes structs correctly even
 when the JSON keys are not in declaration order, without forcing a rescan of the
 object per out-of-order key.
 
@@ -2454,7 +2454,7 @@ On-Demand iterators with no value buffering or extra per-element overhead.
 When you need to extract a known, fixed set of fields from a JSON object and you
 do not care about the order in which they appear in the document, *key selectors*
 let you do it in a single pass. You declare the keys at compile time; simdjson
-builds a perfect hash so that each JSON object can be walked once, matching
+builds a hash function for them so that each JSON object can be walked once, matching
 field names with a fast (SIMD-accelerated) `match_raw` and invoking your
 callbacks for the selected keys regardless of their order in the document.
 
@@ -2465,17 +2465,16 @@ compiled in C++20 mode or later. When that support is present, the macro
 
 Key selection works with hashing.
 A *hash function* maps keys (here, JSON field names such as `"id"` or `"name"`)
-to small integers. A *perfect* hash function is one that, for a fixed and known
-set of keys, maps each key to a distinct slot with no collisions, so a single
-hash computation plus one comparison suffices to identify a key, there is no
-probing and no collision chains.
+to small integers. Because the set of keys is known at compile time, the simdjson
+library searches during compilation (using `consteval`) for a *perfect* hash function,
+which maps each key to a slot of its own. A single hash computation plus one comparison
+then suffices to identify a key. In large sets of similar keys, a few keys may have to
+share a slot, and are then checked one after another.
 
-Because the set of keys is known at compile time, the simdjson library builds the perfect
-hash function during compilation (using `consteval`). All of its lookup tables
-become `static constexpr` data, which the compiler treats as constants at every
-call site and can fully inline. At run time, recognizing a field name reduces to:
-scan its length, compute a hash from a couple of bytes, and perform one
-length-and-bytes comparison, branch-light and SIMD-accelerated.
+All lookup tables become `static constexpr` data, which the compiler treats as constants
+at every call site and can fully inline. At run time, recognizing a field name reduces to:
+compute a hash from a few bytes and, where it is needed, the length of the key, and
+compare the key with a SIMD-accelerated comparison if the hash is that of a selected key.
 
 You declare a selector type from a list of string literals:
 
@@ -2501,8 +2500,8 @@ underlying iterator); after the call the same object instance should not be
 used for further field access or iteration.
 
 What you pass *after* the keys decides what happens with each matched value. The
-forms below all share the same single-pass hot path (the compile-time perfect hash
-plus a SIMD `match_raw`); choose whichever reads best for the task:
+forms below all share the same single-pass hot path (the hash function found at compile
+time plus a SIMD `match_raw`); choose whichever reads best for the task:
 
 | Form | What you pass | Best for |
 |------|---------------|----------|
@@ -2761,10 +2760,12 @@ Key selectors are subject to a few compile-time restrictions:
 - Key length. We currently limit keys to at most 63 characters long.
   A longer key produces a compile-time error. This limitation could be
   eased in the future but we expect longer keys to be unusual.
-- Number of keys. The hard limit is 255 keys, but the compile-time perfect-hash
-  construction may fail (again, a compile-time error) for large or awkward key sets,
-  and compilation time grows with the number of keys. For compilation speed,
-  you may use precompiled headers if you have dozens of keys.
+- Number of keys. The hard limit is 255 keys, and compilation time grows with the
+  number of keys. For compilation speed,
+  you may use precompiled headers if you have dozens of keys. If the compiler
+  reports that a constant expression takes too many steps, which can happen with
+  dozens of long and very similar keys, raise its limit (`-fconstexpr-steps` with
+  Clang, `-fconstexpr-ops-limit` with GCC, `/constexpr:steps` with MSVC).
 - Key contents. Keys must be distinct, non-empty, and must not contain a
   backslash, a double quote, or a null byte. Matching is performed against the
   raw, unescaped JSON key bytes, so a selector key has to equal the key exactly
@@ -2772,21 +2773,21 @@ Key selectors are subject to a few compile-time restrictions:
 
 ### Inspecting the matching algorithm with `describe()`
 
-A selector picks one of a few matching strategies at compile time depending on
-its keys. The static member function `key_selector<...>::describe()` returns a
-human-readable, multi-line `std::string` explaining exactly how the selector
-classifies a key: which strategy was chosen, which bytes (or character positions)
-it inspects, and the contents of the lookup tables. Because it is derived entirely
+The static member function `key_selector<...>::describe()` returns a
+human-readable, multi-line `std::string` explaining exactly how a selector
+looks up a key: which bytes of the key it reads, how it hashes them, and the
+contents of the lookup table. Because it is derived entirely
 from the compile-time tables, `describe()` is itself a constant expression — you
 can use it in a `static_assert`, or simply print it at runtime. (Using it at compile
 time requires a standard library with constexpr `std::string`, i.e.,
 `__cpp_lib_constexpr_string`; with older standard libraries such as libstdc++ 11,
 `describe()` is only available at runtime.)
 
-The most common strategy is a **single 8-bit window**: the matcher reads two bytes
-of the key at a fixed offset, extracts eight bits, and uses them to index a table
-that maps directly to a key. For a two-key selector whose keys differ in their
-first byte:
+The matcher reads four bytes of the key, multiplies them into a 32-bit hash, and
+uses the top bits of the hash to select a row of a table. The row stores the hash of
+its key, so most keys that are not selected are rejected without comparing any
+strings. Otherwise, the key is compared with the key of the row. For a two-key
+selector whose keys differ in their first bytes:
 
 ```cpp
 using fields = ondemand::key_selector<"name", "city">;
@@ -2800,68 +2801,47 @@ key_selector: 2 keys, max key length 4
 keys:
   [0] "name" (length 4)
   [1] "city" (length 4)
-algorithm: single 8-bit window
-  step 1: read 2 bytes at offset 0, interpret them as a little-endian 16-bit value, shift right by 0 bits, and keep the low 8 bits
-  step 2: map that byte through a 256-entry table to a key index (2 means no match):
-    byte 99 ('c') -> key 1
-    byte 110 ('n') -> key 0
-  step 3: confirm the candidate by checking the closing quote sits at the key's length and comparing the key bytes
+step 1: read 4 bytes at offset 0 as a little-endian number
+step 2: hash = number * 0x00005cc1 (32 bits); its top 1 bit(s) select a row
+step 3: the row must hold the same hash:
+  row 0: key 1, hash 0x66a307a3
+  row 1: key 0, hash 0xc679fbee
+step 4: compare the key and its closing quote with the key of that row
 ```
 
-When no single window separates the keys, the selector falls back to a
-**gperf-style perfect hash** (a small set of character positions whose association
-values, added to the key length, index a slot table) or, for awkward key sets, to
-a **hash-and-displace** perfect hash. In those cases `describe()` lists the
-positions (or hash) used, the resulting slot for each key, and the occupied slots
-of the table.
-
-For example, the six keys below are all anagrams of `"abc"`, so no single
-character position is unique to a key and no window can tell them apart — the
-selector uses a gperf-style hash over two positions instead:
+When no four bytes at a fixed offset tell all keys apart, the offset depends on the
+length of the key. If the keys of one length differ in places that are far apart, the
+matcher reads up to four such groups of bytes and combines them:
 
 ```cpp
-using fields = ondemand::key_selector<"abc", "acb", "bac", "bca", "cab", "cba">;
+using fields = ondemand::key_selector<"min_temperature_day", "min_temperature_eve",
+                                      "max_temperature_day", "max_temperature_eve">;
 std::cout << fields::describe();
 ```
 
 prints:
 
 ```
-key_selector: 6 keys, max key length 3
+key_selector: 4 keys, max key length 19
 keys:
-  [0] "abc" (length 3)
-  [1] "acb" (length 3)
-  [2] "bac" (length 3)
-  [3] "bca" (length 3)
-  [4] "cab" (length 3)
-  [5] "cba" (length 3)
-algorithm: gperf-style perfect hash over 2 character position(s)
-  step 1: h = key length
-  step 2: for each position below, add its association value for the key byte there (a position past the key's length contributes 0):
-    position byte index 0
-    position last character
-  step 3: slot = h mod 8 (a power of two, applied as a bitmask)
-  step 4: slot_to_key[slot] gives the candidate key index
-  per-key derivation:
-    "abc": h=9 slot=1
-    "acb": h=6 slot=6
-    "bac": h=10 slot=2
-    "bca": h=4 slot=4
-    "cab": h=8 slot=0
-    "cba": h=5 slot=5
-  occupied slots (slot -> key):
-    slot 0 -> key 4 ("cab", length 3)
-    slot 1 -> key 0 ("abc", length 3)
-    slot 2 -> key 2 ("bac", length 3)
-    slot 4 -> key 3 ("bca", length 3)
-    slot 5 -> key 5 ("cba", length 3)
-    slot 6 -> key 1 ("acb", length 3)
-  confirm the candidate by checking the key length matches and comparing the key bytes
+  [0] "min_temperature_day" (length 19)
+  [1] "min_temperature_eve" (length 19)
+  [2] "max_temperature_day" (length 19)
+  [3] "max_temperature_eve" (length 19)
+step 1: read 4 bytes at each of 2 offset(s) as little-endian numbers and combine them, number = number * 8 + next:
+  key length 19: offsets 0 13, entry 0x00000340
+step 2: hash = number * 0x00003da8 + entry (32 bits); its top 2 bit(s) select a row
+step 3: the row must hold the same hash:
+  row 0: key 0, hash 0x16680450
+  row 1: key 2, hash 0x4b7e0450
+  row 2: key 1, hash 0xbe680450
+  row 3: key 3, hash 0xf37e0450
+step 4: compare the key and its closing quote with the key of that row
 ```
 
-(The exact association values, slots, and table size are chosen by the
-compile-time hash construction; what matters is that each key lands in a distinct
-slot.)
+(The exact offsets, multiplier and rows are chosen by the compile-time search; what
+matters is that each key has a row of its own. In large sets of similar keys, the hash
+may select several rows, which are then checked one after another.)
 
 Since the description is a constant expression, it can be checked at compile time:
 

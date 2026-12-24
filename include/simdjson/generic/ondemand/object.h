@@ -265,8 +265,7 @@ public:
    *
    * Limitations (see key_selector): each key must be at most 63 characters long,
    * and the number of keys should be moderate (hard limit 255; a handful is
-   * best, as the compile-time perfect hash may fail or slow compilation for
-   * large key sets). The keys must be distinct, non-empty, and free of backslash, double-quote and
+   * best, as large key sets slow compilation). The keys must be distinct, non-empty, and free of backslash, double-quote and
    * null bytes.
    *
    * The callback may return either void or an error_code. When it returns an
