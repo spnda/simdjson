@@ -96,6 +96,13 @@ if(SIMDJSON_HAS_INT128)
   endif()
 endif()
 
+# key_selector needs C++20 concepts.
+if(CMAKE_CXX_STANDARD VERSION_GREATER_EQUAL 20 AND NOT MSVC)
+  add_dual_compile_test(key_selector_duplicate_keys)
+  set_property(TEST key_selector_duplicate_keys_should_not_compile PROPERTY WILL_FAIL FALSE)
+  set_property(TEST key_selector_duplicate_keys_should_not_compile PROPERTY PASS_REGULAR_EXPRESSION "key_selector keys must be distinct")
+endif()
+
 # key_selector enforces a 63-character key-length limit at compile time. This
 # needs C++20 concepts, which in this project are enabled together with static
 # reflection, so we only register it there.

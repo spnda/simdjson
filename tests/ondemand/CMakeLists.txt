@@ -54,6 +54,15 @@ add_cpp_test(ondemand_custom_types_document_tests    LABELS ondemand acceptance 
 # macro is needed: the key-selector + object::for_each path is the default, so
 # this is an ordinary test target.
 add_cpp_test(ondemand_key_selector_reflection_tests  LABELS ondemand acceptance per_implementation)
+# Without C++20 this test would be empty.
+add_cpp_test(ondemand_key_selector_large_tests       LABELS ondemand acceptance per_implementation)
+if(NOT SIMDJSON_STATIC_REFLECTION_ENABLED AND NOT CMAKE_CXX_STANDARD GREATER_EQUAL 20)
+  set_target_properties(ondemand_key_selector_large_tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+endif()
+if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+  # The default limit of 100,000 steps is too low for the largest key sets.
+  target_compile_options(ondemand_key_selector_large_tests PRIVATE /constexpr:steps1000000)
+endif()
 add_cpp_test(ondemand_stl_types_tests                LABELS ondemand acceptance per_implementation)
 add_cpp_test(ondemand_convert_tests                  LABELS ondemand acceptance per_implementation)
 add_cpp_test(ondemand_convert_allocation_tests       LABELS ondemand acceptance per_implementation)
