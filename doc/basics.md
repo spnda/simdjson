@@ -2783,9 +2783,10 @@ time requires a standard library with constexpr `std::string`, i.e.,
 `__cpp_lib_constexpr_string`; with older standard libraries such as libstdc++ 11,
 `describe()` is only available at runtime.)
 
-The matcher reads four bytes of the key, multiplies them into a 32-bit hash, and
-uses the top bits of the hash to select a row of a table. The row stores the hash of
-its key, so most keys that are not selected are rejected without comparing any
+The matcher reads four bytes of the key as a 32-bit hash and uses a few of its bits to
+select a row of a table. If no such bits tell all keys apart, the four bytes are
+multiplied first, and the top bits of the product select the row. The row stores the
+hash of its key, so most keys that are not selected are rejected without comparing any
 strings. Otherwise, the key is compared with the key of the row. For a two-key
 selector whose keys differ in their first bytes:
 
@@ -2802,10 +2803,10 @@ keys:
   [0] "name" (length 4)
   [1] "city" (length 4)
 step 1: read 4 bytes at offset 0 as a little-endian number
-step 2: hash = number * 0x00005cc1 (32 bits); its top 1 bit(s) select a row
+step 2: hash = number * 0x00000001 (32 bits); 1 bit(s) from bit 0 select a row
 step 3: the row must hold the same hash:
-  row 0: key 1, hash 0x66a307a3
-  row 1: key 0, hash 0xc679fbee
+  row 0: key 0, hash 0x656d616e
+  row 1: key 1, hash 0x79746963
 step 4: compare the key and its closing quote with the key of that row
 ```
 
@@ -2831,12 +2832,12 @@ keys:
   [3] "max_temperature_eve" (length 19)
 step 1: read 4 bytes at each of 2 offset(s) as little-endian numbers and combine them, number = number * 8 + next:
   key length 19: offsets 0 13, entry 0x00000340
-step 2: hash = number * 0x00003da8 + entry (32 bits); its top 2 bit(s) select a row
+step 2: hash = number * 0x90d7a28b + entry (32 bits); 2 bit(s) from bit 30 select a row
 step 3: the row must hold the same hash:
-  row 0: key 0, hash 0x16680450
-  row 1: key 2, hash 0x4b7e0450
-  row 2: key 1, hash 0xbe680450
-  row 3: key 3, hash 0xf37e0450
+  row 0: key 1, hash 0x0d65fd9e
+  row 1: key 2, hash 0x65333d9e
+  row 2: key 0, hash 0x8265fd9e
+  row 3: key 3, hash 0xf0333d9e
 step 4: compare the key and its closing quote with the key of that row
 ```
 

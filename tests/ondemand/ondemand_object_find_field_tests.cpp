@@ -1377,7 +1377,7 @@ namespace object_tests {
 
     // No key can match an empty row, because its hash belongs to another slot.
     for (std::size_t row = 0; Selector::size() > 1 && row < Selector::table.hash.size(); ++row) {
-      const std::size_t slot = ondemand::key_selector_detail::slot_of(Selector::table.hash[row], Selector::plan.bits);
+      const std::size_t slot = ondemand::key_selector_detail::slot_of(Selector::table.hash[row], Selector::plan);
       const bool is_empty = Selector::table.index[row] == Selector::size();
       ASSERT_EQUAL(slot != row / Selector::plan.rows_per_slot, is_empty);
     }
@@ -1421,6 +1421,26 @@ namespace object_tests {
     using fixed = ondemand::key_selector<"name", "city">;
     static_assert(fixed::plan.length == length_use::none && fixed::plan.sections == 1);
     ASSERT_TRUE(selector_matches_search<fixed>());
+
+    // A few bits of the keys select the row, here the first bit.
+    static_assert(fixed::plan.multiplier == 1 && fixed::plan.shift == 0 && fixed::plan.bits == 1);
+
+    // Nothing is known about the byte behind the shortest key and its closing quote, so the hash drops it.
+    using window_short = ondemand::key_selector<"id", "name", "url">;
+    static_assert(window_short::plan.multiplier == 256 && window_short::plan.shift >= 8);
+    ASSERT_TRUE(selector_matches_search<window_short>());
+
+    // The bits are behind the bytes that all keys share.
+    using window_at_offset = ondemand::key_selector<"key_one", "key_two", "key_six", "key_five">;
+    static_assert(window_at_offset::plan.multiplier == 1 && window_at_offset::plan.fixed_offset == 4);
+    ASSERT_TRUE(selector_matches_search<window_at_offset>());
+
+    // No few bits tell these keys apart, but the hash of their first bytes does.
+    using mixed = ondemand::key_selector<
+        "created_at", "id", "text", "in_reply_to_status_id", "user", "retweet_count", "favorite_count">;
+    static_assert(mixed::plan.length == length_use::none && mixed::plan.shift == 32 - mixed::plan.bits &&
+                  !std::has_single_bit(mixed::plan.multiplier));
+    ASSERT_TRUE(selector_matches_search<mixed>());
 
     // The keys start with the same bytes, but have different lengths.
     using added = ondemand::key_selector<"id", "id_first", "id_second">;
@@ -1542,10 +1562,10 @@ namespace object_tests {
         "  [0] \"name\" (length 4)\n"
         "  [1] \"city\" (length 4)\n"
         "step 1: read 4 bytes at offset 0 as a little-endian number\n"
-        "step 2: hash = number * 0x00005cc1 (32 bits); its top 1 bit(s) select a row\n"
+        "step 2: hash = number * 0x00000001 (32 bits); 1 bit(s) from bit 0 select a row\n"
         "step 3: the row must hold the same hash:\n"
-        "  row 0: key 1, hash 0x66a307a3\n"
-        "  row 1: key 0, hash 0xc679fbee\n"
+        "  row 0: key 0, hash 0x656d616e\n"
+        "  row 1: key 1, hash 0x79746963\n"
         "step 4: compare the key and its closing quote with the key of that row\n");
 
     // The second example of doc/basics.md: an offset for each key length, and two sections.
@@ -1560,19 +1580,19 @@ namespace object_tests {
         "  [3] \"max_temperature_eve\" (length 19)\n"
         "step 1: read 4 bytes at each of 2 offset(s) as little-endian numbers and combine them, number = number * 8 + next:\n"
         "  key length 19: offsets 0 13, entry 0x00000340\n"
-        "step 2: hash = number * 0x00003da8 + entry (32 bits); its top 2 bit(s) select a row\n"
+        "step 2: hash = number * 0x90d7a28b + entry (32 bits); 2 bit(s) from bit 30 select a row\n"
         "step 3: the row must hold the same hash:\n"
-        "  row 0: key 0, hash 0x16680450\n"
-        "  row 1: key 2, hash 0x4b7e0450\n"
-        "  row 2: key 1, hash 0xbe680450\n"
-        "  row 3: key 3, hash 0xf37e0450\n"
+        "  row 0: key 1, hash 0x0d65fd9e\n"
+        "  row 1: key 2, hash 0x65333d9e\n"
+        "  row 2: key 0, hash 0x8265fd9e\n"
+        "  row 3: key 3, hash 0xf0333d9e\n"
         "step 4: compare the key and its closing quote with the key of that row\n");
 
     // The numbers of other selectors follow from the search, so only the form is checked.
     using added = ondemand::key_selector<"id", "id_first", "id_second">;
     const std::string added_text = added::describe();
     ASSERT_TRUE(added_text.find("step 1: read 4 bytes at offset 0 as a little-endian number\n") != std::string::npos);
-    ASSERT_TRUE(added_text.find(" + (key length << " + std::to_string(32 - added::plan.bits) + ") (32 bits); its top ") != std::string::npos);
+    ASSERT_TRUE(added_text.find(" + (key length << " + std::to_string(32 - added::plan.bits) + ") (32 bits); " + std::to_string(added::plan.bits) + " bit(s) from bit ") != std::string::npos);
     using single = ondemand::key_selector<"only">;
     ASSERT_EQUAL(single::describe(),
         "key_selector: 1 keys, max key length 4\n"
@@ -1592,7 +1612,7 @@ namespace object_tests {
     using shared = decltype(marked_selector<24>(std::make_index_sequence<24>{}));
     const std::string text = shared::describe();
     ASSERT_TRUE(text.find("read 4 bytes at each of 4 offset(s)") != std::string::npos);
-    ASSERT_TRUE(text.find("bit(s) select the first of " + std::to_string(shared::plan.rows_per_slot) + " rows\n") != std::string::npos);
+    ASSERT_TRUE(text.find(" select the first of " + std::to_string(shared::plan.rows_per_slot) + " rows\n") != std::string::npos);
     ASSERT_TRUE(text.find("step 3: one of the rows must hold the same hash:\n") != std::string::npos);
     TEST_SUCCEED();
   }

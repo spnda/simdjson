@@ -107,13 +107,16 @@ enum class length_use : std::uint8_t {
  *   hash = number * multiplier + (length << (32 - bits))   (length_use::added)
  *   hash = number * multiplier + entry[length]             (length_use::table)
  *
- * The top bits of the hash are the slot, and a slot is one or more rows. A lookup that adds the length reads the bytes
- * of the key without waiting for the length, and needs no entry.
+ * A few neighboring bits of the hash are the slot, and a slot is one or more rows. Where such bits of the section itself
+ * tell all keys apart, the multiplier only drops the bytes behind a short key. Otherwise it mixes all bits of the number
+ * into the top bits, which are the slot then. A lookup that adds the length reads the bytes of the key without waiting
+ * for the length, and needs no entry.
  */
 struct slot_plan {
   std::uint32_t multiplier{1};
   std::uint32_t fixed_offset{0};
-  std::uint8_t bits{0}; // of the hash that are the slot
+  std::uint8_t bits{0};  // of the hash that are the slot
+  std::uint8_t shift{0}; // of the lowest of these bits
   std::uint8_t sections{1};
   std::uint16_t rows_per_slot{1};
   // Without a table there is one section, at fixed_offset, and no entry.
@@ -126,8 +129,8 @@ constexpr std::size_t offset_of(const std::uint32_t entry, const std::size_t sec
   return (entry >> (OFFSET_BITS * section)) & ((1 << OFFSET_BITS) - 1);
 }
 
-constexpr std::size_t slot_of(const std::uint32_t hash, const std::size_t bits) noexcept {
-  return bits == 0 ? 0 : std::size_t{hash >> (32 - bits)};
+constexpr std::size_t slot_of(const std::uint32_t hash, const slot_plan &plan) noexcept {
+  return std::size_t{hash >> plan.shift} & ((std::size_t{1} << plan.bits) - 1);
 }
 
 // What moves the slot with length_use::added.
@@ -200,7 +203,7 @@ public:
     }
 
     read_sections();
-    if (use_fixed_offset(plan)) {
+    if (use_window(plan) || use_fixed_offset(plan)) {
       return plan;
     }
 
@@ -277,6 +280,37 @@ private:
     std::uint16_t uses[CAPACITY]{};
     std::uint32_t values[CAPACITY]{};
   };
+
+  // A few neighboring bits at the same place in every key that differ between all keys. They select the row without a
+  // multiplication, so that a wrong guess of whether the key is selected ends sooner.
+  constexpr bool use_window(slot_plan &plan) const noexcept {
+    // At the offsets up to the last one, a section has as many known bytes as at the start of the key.
+    const std::size_t last_offset = shortest + 1 - section_width(0);
+    const std::size_t unknown_bits = 8 * (SECTION_SIZE - section_width(0));
+    for (std::size_t bits = std::bit_width(N - 1); (std::size_t{1} << bits) <= plan.entry.size(); ++bits) {
+      plan.bits = std::uint8_t(bits);
+      for (std::size_t bit = 0; bit + bits <= 8 * (shortest + 1); ++bit) {
+        const std::size_t offset = bit / 8 < last_offset ? bit / 8 : last_offset;
+        plan.shift = std::uint8_t(unknown_bits + bit - 8 * offset);
+        std::uint64_t used = 0;
+        std::size_t i = 0;
+        for (; i < N; ++i) {
+          const std::uint64_t slot = std::uint64_t{1} << slot_of(section[offset][i] << unknown_bits, plan);
+          if ((used & slot) != 0) {
+            break;
+          }
+          used |= slot;
+        }
+
+        if (i == N) {
+          plan.multiplier = std::uint32_t{1} << unknown_bits;
+          plan.fixed_offset = std::uint32_t(offset);
+          return true;
+        }
+      }
+    }
+    return false;
+  }
 
   // One section at the same place in every key.
   constexpr bool use_fixed_offset(slot_plan &plan) noexcept {
@@ -372,17 +406,10 @@ private:
     return z ^ (z >> 31);
   }
 
-  // A multiple of 2^(8 * unknown_bytes), which drops the last bytes of a section that lie behind the shortest key.
-  // The first candidates have only 16 bits that are not zero: arm64 loads them with one instruction.
-  static constexpr std::uint32_t next_multiplier(std::uint64_t &state, const std::size_t attempt,
-                                                 const std::size_t unknown_bytes) noexcept {
-    const std::uint64_t random = next_random(state);
-    std::uint32_t multiplier = std::uint32_t(random);
-    if (attempt < 128) {
-      const bool high = unknown_bytes >= 2 || attempt % 2 == 1;
-      multiplier = high ? std::uint32_t((random & 0xFFFF) | 1) << 16 : std::uint32_t(random & 0xFFFF);
-    }
-    return (multiplier >> (8 * unknown_bytes)) << (8 * unknown_bytes);
+  // An odd number times 2^(8 * unknown_bytes), which drops the last bytes of a section that lie behind the shortest key
+  // and no others: numbers that differ in the known bytes have different hashes.
+  static constexpr std::uint32_t next_multiplier(std::uint64_t &state, const std::size_t unknown_bytes) noexcept {
+    return (std::uint32_t(next_random(state)) | 1) << (8 * unknown_bytes);
   }
 
   // Whether random slots have a fair chance to hold a group of `count` keys: the expected number of slots with too
@@ -407,10 +434,11 @@ private:
       }
 
       plan.bits = std::uint8_t(bits);
+      plan.shift = std::uint8_t(32 - bits);
       slots_tested = 0;
       std::uint64_t state = 1;
-      for (std::size_t attempt = 0; attempt < 256 && slots_tested < 4096; ++attempt) {
-        plan.multiplier = next_multiplier(state, attempt, unknown_bytes);
+      while (slots_tested < 4096) {
+        plan.multiplier = next_multiplier(state, unknown_bytes);
         for (std::size_t slot = 0; slot < (std::size_t{1} << bits); ++slot) {
           filled[slot] = 0;
         }
@@ -444,7 +472,7 @@ private:
       ++slots_tested;
       const std::uint32_t added =
           plan.length == length_use::added ? length_in_hash(keys[order[i]].size(), plan.bits) : offsets_entry;
-      slot[i] = slot_of(numbers[i] * plan.multiplier + added, plan.bits);
+      slot[i] = slot_of(numbers[i] * plan.multiplier + added, plan);
       if (++own[slot[i]] > rows) {
         return false;
       }
@@ -625,7 +653,7 @@ make_table(const std::array<std::string_view, N> &keys, const slot_plan &plan) n
 
     // The hash of an empty row belongs to another slot, so that no key matches it.
     if (plan.bits != 0) {
-      table.hash[row] = std::uint32_t((row / plan.rows_per_slot) ^ 1) << (32 - plan.bits);
+      table.hash[row] = std::uint32_t((row / plan.rows_per_slot) ^ 1) << plan.shift;
     }
   }
 
@@ -642,7 +670,7 @@ make_table(const std::array<std::string_view, N> &keys, const slot_plan &plan) n
     const std::uint32_t hash = number * plan.multiplier + added;
 
     // Equal keys have the same slot, so it is enough to compare a key with those in its slot.
-    std::size_t row = slot_of(hash, plan.bits) * plan.rows_per_slot;
+    std::size_t row = slot_of(hash, plan) * plan.rows_per_slot;
     const std::size_t next_slot = row + plan.rows_per_slot;
     for (; row < next_slot && table.index[row] != N; ++row) {
       if (keys[table.index[row]] == keys[k]) {
@@ -827,7 +855,7 @@ struct key_selector {
       }
     }
 
-    std::size_t row = key_selector_detail::slot_of(hash, plan.bits) * plan.rows_per_slot;
+    std::size_t row = key_selector_detail::slot_of(hash, plan) * plan.rows_per_slot;
     for (std::size_t i = 0; i < plan.rows_per_slot; ++i, ++row) {
       if (table.hash[row] == hash && table.rows[row].matches(p)) {
         const std::size_t index = table.index[row];
@@ -915,15 +943,17 @@ struct key_selector {
     }
     s += " (32 bits)";
     if constexpr (plan.bits != 0) {
-      s += "; its top ";
+      s += "; ";
       key_selector_detail::append_uint(s, plan.bits);
+      s += " bit(s) from bit ";
+      key_selector_detail::append_uint(s, plan.shift);
     }
     if constexpr (plan.bits == 0) {
       s += "\nstep 3: the only row must hold the same hash:\n";
     } else if constexpr (plan.rows_per_slot == 1) {
-      s += " bit(s) select a row\nstep 3: the row must hold the same hash:\n";
+      s += " select a row\nstep 3: the row must hold the same hash:\n";
     } else {
-      s += " bit(s) select the first of ";
+      s += " select the first of ";
       key_selector_detail::append_uint(s, plan.rows_per_slot);
       s += " rows\nstep 3: one of the rows must hold the same hash:\n";
     }
