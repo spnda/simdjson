@@ -1380,6 +1380,13 @@ namespace object_tests {
     return probe("");
   }
 
+  template <std::size_t... Lengths>
+  static bool all_row_widths_match() {
+    // Code that is compiled for different instruction sets shares the tables, so the layout must not depend on them.
+    static_assert(((sizeof(ondemand::key_selector_detail::key_row<Lengths>) == 2 * std::bit_ceil(Lengths + std::size_t{1})) && ...));
+    return (selector_matches_search<decltype(marked_selector<Lengths>(std::make_index_sequence<3>{}))>() && ...);
+  }
+
   // Each form of the lookup: how many sections it needs, and whether their position depends on the key length.
   bool key_selector_sections() {
     TEST_START();
@@ -1421,6 +1428,13 @@ namespace object_tests {
 
     using non_ascii = ondemand::key_selector<"stra\xC3\x9F" "e", "stra\xC3\x9F" "en", "gr\xC3\xB6\xC3\x9F" "e", "\xE5\x90\x8D">;
     ASSERT_TRUE(selector_matches_search<non_ascii>());
+    TEST_SUCCEED();
+  }
+
+  // The longest key and its closing quote just fill a row, or just need the next width.
+  bool key_selector_row_widths() {
+    TEST_START();
+    ASSERT_TRUE((all_row_widths_match<7, 8, 15, 16, 31, 32, 47, 48, 63>()));
     TEST_SUCCEED();
   }
 
@@ -1623,6 +1637,7 @@ namespace object_tests {
            key_selector_many_keys_for_each() &&
            key_selector_prefix_quote_for_each() &&
            key_selector_sections() &&
+           key_selector_row_widths() &&
            key_selector_odd_keys() &&
            key_selector_describe() &&
 #endif

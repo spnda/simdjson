@@ -36,6 +36,18 @@
 #else
   #define SIMDJSON_KEY_SELECTOR_HAS_SSE4_1 0
 #endif
+#if defined(__AVX2__)
+  #include <immintrin.h>
+  #define SIMDJSON_KEY_SELECTOR_HAS_AVX2 1
+#else
+  #define SIMDJSON_KEY_SELECTOR_HAS_AVX2 0
+#endif
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+  #include <immintrin.h>
+  #define SIMDJSON_KEY_SELECTOR_HAS_AVX512 1
+#else
+  #define SIMDJSON_KEY_SELECTOR_HAS_AVX512 0
+#endif
 #if defined(__loongarch_sx)
   #include <lsxintrin.h>
   #define SIMDJSON_KEY_SELECTOR_HAS_LSX 1
@@ -433,87 +445,122 @@ SIMDJSON_KEY_SELECTOR_CONSTEVAL slot_plan make_plan(const std::array<std::string
   return plan_search<N>(keys).run();
 }
 
-#if SIMDJSON_KEY_SELECTOR_HAS_NEON || SIMDJSON_KEY_SELECTOR_HAS_SSE2 || SIMDJSON_KEY_SELECTOR_HAS_LSX
-static constexpr std::size_t MAX_BLOCK_SIZE = 16;
-#else
-static constexpr std::size_t MAX_BLOCK_SIZE = 8;
-#endif
-
 /**
- * A key with its closing quote, in blocks of 8 or 16 bytes. The mask of a block selects the bytes that belong to the
- * key. The key set holds no quote and no backslash, so a match can only be the whole key.
+ * A key with its closing quote, padded to 8, 16, 32 or 64 bytes, and a mask of the bytes that belong to it. The key set
+ * holds no quote and no backslash, so a match can only be the whole key.
+ *
+ * The layout is the same for every instruction set, because files of one program that are compiled for different
+ * instruction sets share these tables. Each instruction set reads a row in steps of its own size.
  */
 template <std::size_t MaxKeyLen>
 struct key_row {
-  static constexpr std::size_t BLOCK_SIZE = MaxKeyLen < 8 ? 8 : MAX_BLOCK_SIZE;
-  static constexpr std::size_t BLOCKS = MaxKeyLen / BLOCK_SIZE + 1;
+  static constexpr std::size_t WIDTH = MaxKeyLen < 8 ? 8 : std::bit_ceil(MaxKeyLen + 1);
 
-  struct alignas(2 * BLOCK_SIZE) block {
-    std::array<char, BLOCK_SIZE> bytes{};
-    std::array<char, BLOCK_SIZE> mask{};
-  };
-  std::array<block, BLOCKS> blocks{};
+  // Rows do not cross a cache line, or start at one.
+  static constexpr std::size_t ALIGNMENT = WIDTH < 32 ? 2 * WIDTH : 64;
+
+  alignas(ALIGNMENT) std::array<char, WIDTH> bytes{};
+  std::array<char, WIDTH> mask{};
 
   simdjson_really_inline bool matches(const char *p) const noexcept {
-    if constexpr (BLOCK_SIZE == 8) {
-      std::uint64_t difference = 0;
-      for (std::size_t i = 0; i < BLOCKS; ++i) {
-        difference |= (load_word(p + 8 * i) ^ load_word(blocks[i].bytes.data())) & load_word(blocks[i].mask.data());
-      }
-      return difference == 0;
-    } else {
-      return matches_simd(p);
+#if SIMDJSON_KEY_SELECTOR_HAS_AVX512
+    if constexpr (WIDTH == 64) {
+      return matches_avx512(p);
     }
+#endif // SIMDJSON_KEY_SELECTOR_HAS_AVX512
+#if SIMDJSON_KEY_SELECTOR_HAS_AVX2
+    if constexpr (WIDTH >= 32) {
+      return matches_avx2(p);
+    }
+#endif // SIMDJSON_KEY_SELECTOR_HAS_AVX2
+#if SIMDJSON_KEY_SELECTOR_HAS_NEON || SIMDJSON_KEY_SELECTOR_HAS_SSE2 || SIMDJSON_KEY_SELECTOR_HAS_LSX
+    if constexpr (WIDTH >= 16) {
+      return matches_16_bytes(p);
+    }
+#endif // SIMDJSON_KEY_SELECTOR_HAS_NEON || SIMDJSON_KEY_SELECTOR_HAS_SSE2 || SIMDJSON_KEY_SELECTOR_HAS_LSX
+    return matches_8_bytes(p);
   }
 
 private:
-  static simdjson_really_inline std::uint64_t load_word(const char *p) noexcept {
-    std::uint64_t word;
-    std::memcpy(&word, p, sizeof(word));
-    return word;
+  simdjson_really_inline bool matches_8_bytes(const char *p) const noexcept {
+    const auto load = [](const char *q) noexcept {
+      std::uint64_t word;
+      std::memcpy(&word, q, sizeof(word));
+      return word;
+    };
+
+    std::uint64_t difference = 0;
+    for (std::size_t i = 0; i <= MaxKeyLen; i += 8) {
+      difference |= (load(p + i) ^ load(bytes.data() + i)) & load(mask.data() + i);
+    }
+    return difference == 0;
   }
 
-  simdjson_really_inline bool matches_simd([[maybe_unused]] const char *p) const noexcept {
 #if SIMDJSON_KEY_SELECTOR_HAS_NEON
+  simdjson_really_inline bool matches_16_bytes(const char *p) const noexcept {
     const auto load = [](const char *q) noexcept { return vld1q_u8(reinterpret_cast<const std::uint8_t *>(q)); };
     uint8x16_t difference = vdupq_n_u8(0);
-    for (std::size_t i = 0; i < BLOCKS; ++i) {
-      const uint8x16_t changed = veorq_u8(load(p + 16 * i), load(blocks[i].bytes.data()));
-      const uint8x16_t in_key = vandq_u8(changed, load(blocks[i].mask.data()));
+    for (std::size_t i = 0; i <= MaxKeyLen; i += 16) {
+      const uint8x16_t changed = veorq_u8(load(p + i), load(bytes.data() + i));
+      const uint8x16_t in_key = vandq_u8(changed, load(mask.data() + i));
       difference = i == 0 ? in_key : vorrq_u8(difference, in_key);
     }
     const uint32x4_t words = vreinterpretq_u32_u8(difference);
     return vgetq_lane_u64(vreinterpretq_u64_u32(vpmaxq_u32(words, words)), 0) == 0;
+  }
 #elif SIMDJSON_KEY_SELECTOR_HAS_SSE4_1
+  simdjson_really_inline bool matches_16_bytes(const char *p) const noexcept {
     const auto load = [](const char *q) noexcept { return _mm_loadu_si128(reinterpret_cast<const __m128i *>(q)); };
     __m128i difference = _mm_setzero_si128();
-    for (std::size_t i = 0; i < BLOCKS; ++i) {
-      const __m128i changed = _mm_xor_si128(load(p + 16 * i), load(blocks[i].bytes.data()));
-      const __m128i in_key = _mm_and_si128(changed, load(blocks[i].mask.data()));
+    for (std::size_t i = 0; i <= MaxKeyLen; i += 16) {
+      const __m128i changed = _mm_xor_si128(load(p + i), load(bytes.data() + i));
+      const __m128i in_key = _mm_and_si128(changed, load(mask.data() + i));
       difference = i == 0 ? in_key : _mm_or_si128(difference, in_key);
     }
     return _mm_testz_si128(difference, difference) != 0;
+  }
 #elif SIMDJSON_KEY_SELECTOR_HAS_SSE2
+  simdjson_really_inline bool matches_16_bytes(const char *p) const noexcept {
     const auto load = [](const char *q) noexcept { return _mm_loadu_si128(reinterpret_cast<const __m128i *>(q)); };
     __m128i difference = _mm_setzero_si128();
-    for (std::size_t i = 0; i < BLOCKS; ++i) {
-      const __m128i equal = _mm_cmpeq_epi8(load(p + 16 * i), load(blocks[i].bytes.data()));
-      const __m128i in_key = _mm_andnot_si128(equal, load(blocks[i].mask.data()));
+    for (std::size_t i = 0; i <= MaxKeyLen; i += 16) {
+      const __m128i equal = _mm_cmpeq_epi8(load(p + i), load(bytes.data() + i));
+      const __m128i in_key = _mm_andnot_si128(equal, load(mask.data() + i));
       difference = i == 0 ? in_key : _mm_or_si128(difference, in_key);
     }
     return _mm_movemask_epi8(difference) == 0;
+  }
 #elif SIMDJSON_KEY_SELECTOR_HAS_LSX
+  simdjson_really_inline bool matches_16_bytes(const char *p) const noexcept {
     __m128i difference = __lsx_vldi(0);
-    for (std::size_t i = 0; i < BLOCKS; ++i) {
-      const __m128i changed = __lsx_vxor_v(__lsx_vld(p + 16 * i, 0), __lsx_vld(blocks[i].bytes.data(), 0));
-      const __m128i in_key = __lsx_vand_v(changed, __lsx_vld(blocks[i].mask.data(), 0));
+    for (std::size_t i = 0; i <= MaxKeyLen; i += 16) {
+      const __m128i changed = __lsx_vxor_v(__lsx_vld(p + i, 0), __lsx_vld(bytes.data() + i, 0));
+      const __m128i in_key = __lsx_vand_v(changed, __lsx_vld(mask.data() + i, 0));
       difference = i == 0 ? in_key : __lsx_vor_v(difference, in_key);
     }
     return __lsx_bz_v(difference);
-#else
-    return false; // blocks have 8 bytes here
-#endif
   }
+#endif // SIMDJSON_KEY_SELECTOR_HAS_NEON
+
+#if SIMDJSON_KEY_SELECTOR_HAS_AVX2
+  simdjson_really_inline bool matches_avx2(const char *p) const noexcept {
+    const auto load = [](const char *q) noexcept { return _mm256_loadu_si256(reinterpret_cast<const __m256i *>(q)); };
+    __m256i difference = _mm256_setzero_si256();
+    for (std::size_t i = 0; i <= MaxKeyLen; i += 32) {
+      const __m256i changed = _mm256_xor_si256(load(p + i), load(bytes.data() + i));
+      const __m256i in_key = _mm256_and_si256(changed, load(mask.data() + i));
+      difference = i == 0 ? in_key : _mm256_or_si256(difference, in_key);
+    }
+    return _mm256_testz_si256(difference, difference) != 0;
+  }
+#endif // SIMDJSON_KEY_SELECTOR_HAS_AVX2
+
+#if SIMDJSON_KEY_SELECTOR_HAS_AVX512
+  simdjson_really_inline bool matches_avx512(const char *p) const noexcept {
+    const __m512i changed = _mm512_xor_si512(_mm512_loadu_si512(p), _mm512_loadu_si512(bytes.data()));
+    return _mm512_test_epi8_mask(changed, _mm512_loadu_si512(mask.data())) == 0;
+  }
+#endif // SIMDJSON_KEY_SELECTOR_HAS_AVX512
 };
 
 /**
@@ -524,9 +571,7 @@ template <std::size_t N, std::size_t Rows, std::size_t MaxKeyLen>
 struct key_table {
   alignas(64) std::array<std::uint32_t, Rows> hash{};
   std::array<std::uint8_t, Rows> index{};
-  // Rows of two blocks do not cross a cache line.
-  static constexpr std::size_t ROW_ALIGNMENT = key_row<MaxKeyLen>::BLOCKS > 1 ? 64 : alignof(key_row<MaxKeyLen>);
-  alignas(ROW_ALIGNMENT) std::array<key_row<MaxKeyLen>, Rows> rows{};
+  std::array<key_row<MaxKeyLen>, Rows> rows{};
   bool distinct{true}; // no key occurs twice
   bool complete{true}; // every key has a row in its slot
 };
@@ -577,15 +622,20 @@ make_table(const std::array<std::string_view, N> &keys, const slot_plan &plan) n
     table.hash[row] = hash;
     table.index[row] = std::uint8_t(k);
     for (std::size_t i = 0; i <= keys[k].size(); ++i) {
-      auto &block = table.rows[row].blocks[i / key_row<MaxKeyLen>::BLOCK_SIZE];
-      block.bytes[i % key_row<MaxKeyLen>::BLOCK_SIZE] = i == keys[k].size() ? '"' : keys[k][i];
-      block.mask[i % key_row<MaxKeyLen>::BLOCK_SIZE] = char(0xFF);
+      table.rows[row].bytes[i] = i == keys[k].size() ? '"' : keys[k][i];
+      table.rows[row].mask[i] = char(0xFF);
     }
   }
   return table;
 }
 
-// Where the first quote is among the MAX_BLOCK_SIZE bytes at p, or MAX_BLOCK_SIZE when there is none.
+#if SIMDJSON_KEY_SELECTOR_HAS_NEON || SIMDJSON_KEY_SELECTOR_HAS_SSE2 || SIMDJSON_KEY_SELECTOR_HAS_LSX
+static constexpr std::size_t QUOTE_STEP = 16;
+#else
+static constexpr std::size_t QUOTE_STEP = 8;
+#endif
+
+// Where the first quote is among the QUOTE_STEP bytes at p, or QUOTE_STEP when there is none.
 simdjson_really_inline std::size_t find_quote(const char *p) noexcept {
 #if SIMDJSON_KEY_SELECTOR_HAS_NEON
   const uint8x16_t quotes = vceqq_u8(vld1q_u8(reinterpret_cast<const std::uint8_t *>(p)), vdupq_n_u8('"'));
@@ -609,9 +659,9 @@ simdjson_really_inline std::size_t find_quote(const char *p) noexcept {
 // The length of the key at p, or more than MaxKeyLen when the key is longer than that.
 template <std::size_t MaxKeyLen>
 simdjson_really_inline std::size_t find_key_length(const char *p) noexcept {
-  for (std::size_t i = 0; i <= MaxKeyLen; i += MAX_BLOCK_SIZE) {
+  for (std::size_t i = 0; i <= MaxKeyLen; i += QUOTE_STEP) {
     const std::size_t quote = find_quote(p + i);
-    if (quote != MAX_BLOCK_SIZE) {
+    if (quote != QUOTE_STEP) {
       return i + quote;
     }
   }
