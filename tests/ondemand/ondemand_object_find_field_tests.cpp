@@ -232,6 +232,22 @@ namespace object_tests {
       ASSERT_SUCCESS( parser.iterate(unclosed).get(doc) );
       ASSERT_SUCCESS( doc.get_object().get(object) );
       ASSERT_ERROR( object.find_field("next"), INCOMPLETE_ARRAY_OR_OBJECT );
+      // The reported location is the last token of the document.
+      const char *location{};
+      ASSERT_SUCCESS( doc.current_location().get(location) );
+      ASSERT_EQUAL( location - unclosed.data(), std::ptrdiff_t(unclosed.size() - 1) );
+
+      // Skipping does not read past the last token: closing brackets that follow the
+      // document in the same buffer do not close its containers. raw_json() gets there,
+      // while the accessors of a root array reject the document before.
+      for (const std::string &tail : { scalars + "]", scalars + ",]" }) {
+        const std::string json = "[[" + tail;
+        const std::string buffer = json + std::string(SIMDJSON_PADDING, ']');
+        const padded_string_view view(buffer.data(), json.size(), buffer.size());
+        std::string_view raw;
+        ASSERT_SUCCESS( parser.iterate(view).get(doc) );
+        ASSERT_ERROR( doc.raw_json().get(raw), INCOMPLETE_ARRAY_OR_OBJECT );
+      }
 
       // The container that is skipped was read in part, a few levels down.
       const padded_string partial(std::string("{\"skip\":{\"a\":[[2,") + (n ? scalars : "1") + "],3],\"b\":4},\"next\":7}");
@@ -383,6 +399,102 @@ namespace object_tests {
     auto selected = object.for_each<"x", "id">(x, id);
     ASSERT_ERROR( selected.error, TAPE_ERROR );
     ASSERT_EQUAL( selected.matched_count, 1u );
+    ASSERT_FALSE( doc.is_alive() );
+    TEST_SUCCEED();
+  }
+
+  // Every other fatal error that for_each() meets abandons the document too.
+  bool object_for_each_fatal_error() {
+    TEST_START();
+    ondemand::parser parser;
+    ondemand::document doc;
+    ondemand::object object;
+    struct test_case {
+      padded_string json;
+      simdjson::error_code error;
+      size_t matched_count;
+    };
+    const test_case cases[] = {
+      {R"({"id" 2})"_padded, TAPE_ERROR, 0},                         // no colon
+      {R"({"id":0,1:2})"_padded, TAPE_ERROR, 1},                     // key is not a string
+      {R"({"id":0,"x":[[1})"_padded, INCOMPLETE_ARRAY_OR_OBJECT, 1}, // skipped value
+      {R"({"id":[[1})"_padded, INCOMPLETE_ARRAY_OR_OBJECT, 1}        // selected value that was not read
+    };
+    for (const auto &[json, error, matched_count] : cases) {
+      ASSERT_SUCCESS( parser.iterate(json).get(doc) );
+      ASSERT_SUCCESS( doc.get_object().get(object) );
+      auto result = object.for_each<"id", "y">([](ondemand::value) {}, [](ondemand::value) {});
+      ASSERT_ERROR( result.error, error );
+      ASSERT_EQUAL( result.matched_count, matched_count );
+      ASSERT_FALSE( doc.is_alive() );
+    }
+    TEST_SUCCEED();
+  }
+
+  // for_each() does not look past the last key that it needs.
+  bool object_for_each_stops_early() {
+    TEST_START();
+    auto json = R"({"x":1,"y" 2})"_padded;
+    ondemand::parser parser;
+    ondemand::document doc;
+    ondemand::object object;
+    int64_t x{};
+    ASSERT_SUCCESS( parser.iterate(json).get(doc) );
+    ASSERT_SUCCESS( doc.get_object().get(object) );
+    auto result = object.for_each<"x">(x);
+    ASSERT_SUCCESS( result.error );
+    ASSERT_EQUAL( result.matched_count, 1u );
+    ASSERT_TRUE( doc.is_alive() );
+    TEST_SUCCEED();
+  }
+
+  // The callback may take the index by reference and change it.
+  bool object_for_each_changed_index() {
+    TEST_START();
+    auto json = R"({"x":1,"y":2})"_padded;
+    ondemand::parser parser;
+    ondemand::document doc;
+    ondemand::object object;
+    ASSERT_SUCCESS( parser.iterate(json).get(doc) );
+    ASSERT_SUCCESS( doc.get_object().get(object) );
+    auto result = object.for_each<ondemand::key_selector<"x", "y">>([](auto &&index, ondemand::value) {
+      index = 1000;
+    });
+    ASSERT_SUCCESS( result.error );
+    ASSERT_EQUAL( result.matched_count, 2u );
+    TEST_SUCCEED();
+  }
+
+  // The outer walk ends when a nested for_each() fails. It reports the error only if the callback does.
+  bool object_for_each_nested_error() {
+    TEST_START();
+    auto json = R"({"a":{"b":1 "c":2},"d":3})"_padded;
+    ondemand::parser parser;
+    ondemand::document doc;
+    ondemand::object object;
+    int64_t b{}, d{};
+    ASSERT_SUCCESS( parser.iterate(json).get(doc) );
+    ASSERT_SUCCESS( doc.get_object().get(object) );
+    auto result = object.for_each<"a", "d">([&](ondemand::value v) {
+      ondemand::object nested;
+      if (v.get_object().get(nested) == SUCCESS) {
+        (void)nested.for_each<"c">(b);
+      }
+    }, d);
+    ASSERT_SUCCESS( result.error );
+    ASSERT_EQUAL( result.matched_count, 1u );
+    ASSERT_EQUAL( d, 0 );
+    ASSERT_FALSE( doc.is_alive() );
+
+    ASSERT_SUCCESS( parser.iterate(json).get(doc) );
+    ASSERT_SUCCESS( doc.get_object().get(object) );
+    result = object.for_each<"a", "d">([&](ondemand::value v) -> simdjson::error_code {
+      ondemand::object nested;
+      SIMDJSON_TRY( v.get_object().get(nested) );
+      return nested.for_each<"c">(b).error;
+    }, d);
+    ASSERT_ERROR( result.error, TAPE_ERROR );
+    ASSERT_EQUAL( result.matched_count, 0u );
     ASSERT_FALSE( doc.is_alive() );
     TEST_SUCCEED();
   }
@@ -1094,8 +1206,12 @@ namespace object_tests {
     // Every key in reverse order, the last and the first one twice, then another field.
     std::string json = "{";
     for (size_t i = sel_t::size(); i-- > 0;) {
-      const std::string field = "\"" + std::string(sel_t::key_at(i)) + "\":" + std::to_string(i) + ",";
-      json += i == sel_t::size() - 1 ? field + field : field;
+      std::string field;
+      field.append(1, '"').append(sel_t::key_at(i)).append("\":").append(std::to_string(i)).append(1, ',');
+      json += field;
+      if (i == sel_t::size() - 1) {
+        json += field;
+      }
     }
     json += "\"aA\":0,\"zz\":1}";
     const padded_string padded(json);
@@ -1114,7 +1230,21 @@ namespace object_tests {
       ASSERT_EQUAL( count, 1 );
     }
 
-    // The key whose callback fails does not count.
+    // The keys in the order of the selector, so that the first word fills up first. Nothing after
+    // the last one is read.
+    std::string forward = "{";
+    for (size_t i = 0; i < sel_t::size(); i++) {
+      forward.append(1, '"').append(sel_t::key_at(i)).append("\":0,");
+    }
+    forward += "\"zz\" 1}";
+    const padded_string forward_padded(forward);
+    ASSERT_SUCCESS( parser.iterate(forward_padded).get(doc) );
+    ASSERT_SUCCESS( doc.get_object().get(object) );
+    auto in_order = object.for_each<sel_t>([](std::size_t, ondemand::value) {});
+    ASSERT_SUCCESS( in_order.error );
+    ASSERT_EQUAL( in_order.matched_count, sel_t::size() );
+
+    // The key whose callback fails does not count, and the document stays usable.
     ASSERT_SUCCESS( parser.iterate(padded).get(doc) );
     ASSERT_SUCCESS( doc.get_object().get(object) );
     auto failed = object.for_each<sel_t>([&](std::size_t index, ondemand::value) -> simdjson::error_code {
@@ -1122,6 +1252,7 @@ namespace object_tests {
     });
     ASSERT_ERROR( failed.error, INCORRECT_TYPE );
     ASSERT_EQUAL( failed.matched_count, sel_t::size() - 1 );
+    ASSERT_TRUE( doc.is_alive() );
     TEST_SUCCEED();
   }
 
@@ -1362,6 +1493,10 @@ namespace object_tests {
            object_find_field_key_selector() &&
            object_for_each_callback_error() &&
            object_for_each_missing_comma() &&
+           object_for_each_fatal_error() &&
+           object_for_each_stops_early() &&
+           object_for_each_changed_index() &&
+           object_for_each_nested_error() &&
            object_for_each_variadic_no_exceptions() &&
            key_selector_doc_bind_variables() &&
            key_selector_doc_matched_count() &&
