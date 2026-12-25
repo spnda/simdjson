@@ -840,7 +840,7 @@ simdjson_inline decltype(auto) member_handler(T &out) noexcept {
 // Deserialize the field with the given field index.
 template <typename T>
 simdjson_warn_unused simdjson_inline error_code deserialize_field_at(
-    std::size_t field_index, SIMDJSON_IMPLEMENTATION::ondemand::value field_value, T &out) noexcept(false) {
+    std::size_t field_index, [[maybe_unused]] SIMDJSON_IMPLEMENTATION::ondemand::value field_value, T &out) noexcept(false) {
   std::size_t counter = 0;
   template for (constexpr auto path : cached_eligible_fields<T>) {
     using field = [: path :];
@@ -936,7 +936,7 @@ simdjson_warn_unused simdjson_inline error_code deserialize_members(SIMDJSON_IMP
 template <typename T, std::size_t N>
 simdjson_warn_unused simdjson_inline error_code handle_missing_fields(
     const std::array<bool, N> &seen_field, T &out) noexcept(false) {
-  std::size_t counter = 0;
+  [[maybe_unused]] std::size_t counter = 0;
   template for (constexpr auto path : cached_eligible_fields<T>) {
     using field = [: path :];
     if (!seen_field[counter]) { SIMDJSON_TRY(on_missing_member<field::leaf>(field::get(out))); }
@@ -1246,7 +1246,7 @@ consteval std::vector<const char *> unassignable_keys(std::meta::info type) {
 }
 
 // Deserialization by a single pass over every field of the object, comparing
-// unescaped keys. It is used for structs annotated with deny_unknown_fields
+// unescaped keys unless a key_selector finds the key as it is. It is used for structs annotated with deny_unknown_fields
 // (DenyUnknown = true), where a key that does not map to an eligible field is
 // reported as UNKNOWN_FIELD, and as the fallback for structs whose keys the
 // key_selector or obj[key] cannot match (see keys_fit_selector and
@@ -1261,11 +1261,20 @@ simdjson_warn_unused error_code deserialize_struct_scan(
   for (auto field_result : obj) {
     SIMDJSON_IMPLEMENTATION::ondemand::field json_field;
     SIMDJSON_TRY(std::move(field_result).get(json_field));
-    std::string_view key;
-    SIMDJSON_TRY(json_field.unescaped_key().get(key));
     std::size_t key_index = keys.size();
-    for (std::size_t i = 0; i < keys.size(); ++i) {
-      if (key == std::string_view(keys[i])) { key_index = i; break; }
+    if constexpr (!keys.empty() && keys_fit_selector<T>()) {
+      // Look the key up as it is in the document. A miss may still be a key with escaped characters.
+      key_index = selector_for<T>::match_raw(json_field.key());
+    }
+    std::string_view key;
+    if (key_index == keys.size()) {
+      SIMDJSON_TRY(json_field.unescaped_key().get(key));
+      for (std::size_t i = 0; i < keys.size(); ++i) {
+        if (key == std::string_view(keys[i])) {
+          key_index = i;
+          break;
+        }
+      }
     }
     if (key_index == keys.size()) {
       if constexpr (DenyUnknown) {

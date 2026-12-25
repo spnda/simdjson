@@ -402,6 +402,66 @@ bool enum_names() {
   TEST_SUCCEED();
 }
 
+struct [[= simdjson::deny_unknown_fields]] Strict {
+  uint64_t id = 0;
+  uint64_t id_str = 0;
+  [[= simdjson::rename<"type">, = simdjson::alias<"kind">]] uint64_t category = 0;
+  std::optional<uint64_t> optional{};
+  const uint64_t version = 3;
+};
+
+struct [[= simdjson::deny_unknown_fields]] StrictEmpty {};
+
+struct [[= simdjson::deny_unknown_fields]] StrictQuoted {
+  [[= simdjson::rename<"a\"b">]] uint64_t quoted = 0;
+  uint64_t plain = 0;
+};
+
+template <typename T>
+simdjson::error_code read_strict(const padded_string &json, T &out) {
+  ondemand::parser parser;
+  ondemand::document doc;
+  SIMDJSON_TRY(parser.iterate(json).get(doc));
+  return doc.get(out);
+}
+
+bool strict_structures() {
+  TEST_START();
+  Strict all;
+  ASSERT_SUCCESS(read_strict(R"({"type":3,"id_str":2,"version":[{"id":9}],"id":1,"optional":4})"_padded, all));
+  ASSERT_EQUAL(all.id, 1);
+  ASSERT_EQUAL(all.id_str, 2);
+  ASSERT_EQUAL(all.category, 3);
+  ASSERT_EQUAL(all.optional.value_or(0), 4);
+
+  // The first occurrence of a member counts, whatever name it has. Escaped names are the same names.
+  Strict repeated;
+  ASSERT_SUCCESS(read_strict(R"({"kind":3,"id":1,"type":7,"i\u0064":8,"id_st\u0072":2})"_padded, repeated));
+  ASSERT_EQUAL(repeated.id, 1);
+  ASSERT_EQUAL(repeated.id_str, 2);
+  ASSERT_EQUAL(repeated.category, 3);
+
+  Strict other;
+  ASSERT_ERROR(read_strict(R"({"id":1,"id_str":2,"type":3,"unknown":4})"_padded, other), UNKNOWN_FIELD);
+  ASSERT_ERROR(read_strict(R"({"id":1,"id_str":2,"type":3,"":4})"_padded, other), UNKNOWN_FIELD);
+  ASSERT_ERROR(read_strict(R"({"id":1,"id_str":2,"type":3,"id\"":4})"_padded, other), UNKNOWN_FIELD);
+  ASSERT_ERROR(read_strict(R"({"id":1,"id_str":2,"category":3})"_padded, other), UNKNOWN_FIELD);
+  ASSERT_ERROR(read_strict(R"({"id":1,"id_s":2,"type":3})"_padded, other), UNKNOWN_FIELD);
+  ASSERT_ERROR(read_strict(R"({"id":1,"\x":2,"type":3})"_padded, other), STRING_ERROR);
+  ASSERT_ERROR(read_strict(R"({"id":1,"type":3})"_padded, other), NO_SUCH_FIELD);
+  ASSERT_ERROR(read_strict(R"({"id":"1"})"_padded, other), INCORRECT_TYPE);
+
+  StrictEmpty empty;
+  ASSERT_SUCCESS(read_strict(R"({})"_padded, empty));
+  ASSERT_ERROR(read_strict(R"({"id":1})"_padded, empty), UNKNOWN_FIELD);
+
+  StrictQuoted quoted;
+  ASSERT_SUCCESS(read_strict(R"({"plain":1,"a\"b":2})"_padded, quoted));
+  ASSERT_EQUAL(quoted.quoted, 2);
+  ASSERT_ERROR(read_strict(R"({"plain":1,"a\"b":2,"a":3})"_padded, quoted), UNKNOWN_FIELD);
+  TEST_SUCCEED();
+}
+
 struct Inner {
   uint64_t x = 0;
 };
@@ -570,6 +630,7 @@ bool run() {
          mixed_missing_members() &&
          more_than_64_members() &&
          enum_names() &&
+         strict_structures() &&
          extract_some_members() &&
          extract_members_to_read_later() &&
          callable_members() &&
