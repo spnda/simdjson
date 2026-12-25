@@ -410,6 +410,63 @@ struct [[= simdjson::deny_unknown_fields]] Strict {
   const uint64_t version = 3;
 };
 
+struct Aliased {
+  uint64_t first = 0;
+  [[= simdjson::rename<"second">, = simdjson::alias<"2nd", "two">]] std::string second{};
+  [[= simdjson::alias<"3rd">]] std::optional<uint64_t> third{};
+  std::optional<uint64_t> fourth{};
+  bool fifth = false;
+};
+
+// Every selection of the keys, forwards and backwards.
+bool members_with_aliases() {
+  TEST_START();
+  const std::array<std::string_view, 8> keys{"first", "second", "2nd", "two", "third", "3rd", "fourth", "fifth"};
+  const std::array<std::string_view, 8> values{"1", R"("a")", R"("b")", R"("c")", "5", "6", "7", "true"};
+  ondemand::parser parser;
+  for (size_t selection = 0; selection < 512; ++selection) {
+    std::string json = "{\"other\":[1,{\"first\":9}]";
+    std::string_view second;
+    uint64_t third = 0;
+    for (size_t i = 0; i < keys.size(); ++i) {
+      const size_t k = (selection & 256) != 0 ? keys.size() - 1 - i : i;
+      if ((selection >> k & 1) == 0) {
+        continue;
+      }
+      json += ",\"" + std::string(keys[k]) + "\":" + std::string(values[k]);
+      // The first key of a member counts.
+      if (k >= 1 && k <= 3 && second.empty()) {
+        second = values[k].substr(1, 1);
+      }
+      if ((k == 4 || k == 5) && third == 0) {
+        third = k + 1;
+      }
+    }
+    json += "}";
+
+    const padded_string padded(json);
+    ondemand::document doc;
+    Aliased out;
+    ASSERT_SUCCESS(parser.iterate(padded).get(doc));
+    const bool complete = (selection & 1) != 0 && !second.empty() && (selection & 128) != 0;
+    ASSERT_ERROR(doc.get(out), complete ? SUCCESS : NO_SUCH_FIELD);
+    if (complete) {
+      ASSERT_EQUAL(out.first, 1);
+      ASSERT_EQUAL(out.second, second);
+      ASSERT_EQUAL(out.third.value_or(0), third);
+      ASSERT_EQUAL(out.fourth.value_or(0), (selection & 64) != 0 ? 7 : 0);
+      ASSERT_TRUE(out.fifth);
+    }
+  }
+
+  ondemand::document doc;
+  Aliased out;
+  const auto wrong_type = R"({"first":1,"2nd":2,"fifth":true})"_padded;
+  ASSERT_SUCCESS(parser.iterate(wrong_type).get(doc));
+  ASSERT_ERROR(doc.get(out), INCORRECT_TYPE);
+  TEST_SUCCEED();
+}
+
 struct [[= simdjson::deny_unknown_fields]] StrictEmpty {};
 
 struct [[= simdjson::deny_unknown_fields]] StrictQuoted {
@@ -631,6 +688,7 @@ bool run() {
          more_than_64_members() &&
          enum_names() &&
          strict_structures() &&
+         members_with_aliases() &&
          extract_some_members() &&
          extract_members_to_read_later() &&
          callable_members() &&
