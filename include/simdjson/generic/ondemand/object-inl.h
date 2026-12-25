@@ -709,6 +709,11 @@ simdjson_warn_unused simdjson_inline error_code object::extract_into(T& out) & n
   static_assert(simdjson::detail::requested_json_keys_match_members<FieldNames...>(^^T, true),
                 "extract_into: a requested field name does not match exactly one member of T (after rename, alias and skip)");
 
+  if constexpr (!key_selector_reflection_detail::cached_members_to_extract<T, FieldNames...>.empty()) {
+    if (iter.is_at_iterator_start()) {
+      return key_selector_reflection_detail::extract_members_at_once<FieldNames...>(*this, out);
+    }
+  }
   return key_selector_reflection_detail::extract_members<false, FieldNames...>(*this, out);
 }
 

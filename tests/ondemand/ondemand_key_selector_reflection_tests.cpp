@@ -402,6 +402,149 @@ bool enum_names() {
   TEST_SUCCEED();
 }
 
+struct Inner {
+  uint64_t x = 0;
+};
+
+struct Extracted {
+  uint64_t a = 1;
+  std::optional<std::string> b{"previous"};
+  std::string c{"previous"};
+  std::optional<Inner> d{};
+  uint64_t not_requested = 5;
+};
+
+// Can be called like a callback of for_each, but is read like any other member.
+struct Callable {
+  int64_t number = 0;
+
+  simdjson::error_code operator()(ondemand::value) {
+    number = -1;
+    return SUCCESS;
+  }
+};
+
+template <typename Value>
+simdjson::error_code tag_invoke(simdjson::deserialize_tag, Value &value, Callable &callable) noexcept {
+  return value.get_int64().get(callable.number);
+}
+
+struct WithCallable {
+  uint64_t id = 0;
+  Callable callable{};
+};
+
+bool callable_members() {
+  TEST_START();
+  ondemand::parser parser;
+  ondemand::document doc;
+  const auto json = R"({"callable":5,"id":1})"_padded;
+
+  WithCallable extracted;
+  ASSERT_SUCCESS(parser.iterate(json).get(doc));
+  ASSERT_SUCCESS(doc.extract_into<"id", "callable">(extracted));
+  ASSERT_EQUAL(extracted.callable.number, 5);
+
+  WithCallable read;
+  ASSERT_SUCCESS(parser.iterate(json).get(doc));
+  ASSERT_SUCCESS(doc.get(read));
+  ASSERT_EQUAL(read.callable.number, 5);
+  TEST_SUCCEED();
+}
+
+struct ReadLater {
+  uint64_t id = 0;
+  ondemand::value value{};
+};
+
+struct ObjectReadLater {
+  uint64_t id = 0;
+  std::optional<ondemand::object> value{};
+};
+
+struct ArrayInside {
+  ondemand::array list{};
+};
+
+struct ArrayReadLater {
+  uint64_t id = 0;
+  ArrayInside value{};
+};
+
+// A member that is read after extract_into has to be the last one that is looked up, wherever it is in the document.
+bool extract_members_to_read_later() {
+  TEST_START();
+  ondemand::parser parser;
+  ondemand::document doc;
+  const auto json = R"({"value":{"name":"x","list":[7,8]},"id":1})"_padded;
+  std::string_view name;
+
+  ReadLater value;
+  ASSERT_SUCCESS(parser.iterate(json).get(doc));
+  ASSERT_SUCCESS(doc.extract_into<"id", "value">(value));
+  ASSERT_EQUAL(value.id, 1);
+  ASSERT_SUCCESS(value.value["name"].get_string().get(name));
+  ASSERT_EQUAL(name, "x");
+
+  ObjectReadLater object;
+  ASSERT_SUCCESS(parser.iterate(json).get(doc));
+  ASSERT_SUCCESS(doc.extract_into<"id", "value">(object));
+  ASSERT_TRUE(object.value.has_value());
+  ASSERT_SUCCESS((*object.value)["name"].get_string().get(name));
+  ASSERT_EQUAL(name, "x");
+
+  ArrayReadLater array;
+  uint64_t number = 0;
+  ASSERT_SUCCESS(parser.iterate(json).get(doc));
+  ASSERT_SUCCESS(doc.extract_into<"id", "value">(array));
+  ASSERT_SUCCESS(array.value.list.at(1).get_uint64().get(number));
+  ASSERT_EQUAL(number, 8);
+  TEST_SUCCEED();
+}
+
+bool extract_some_members() {
+  TEST_START();
+  ondemand::parser parser;
+  ondemand::document doc;
+  ondemand::object object;
+  const auto extract = [&](const padded_string &json, Extracted &out) -> simdjson::error_code {
+    SIMDJSON_TRY(parser.iterate(json).get(doc));
+    SIMDJSON_TRY(doc.get_object().get(object));
+    return object.extract_into<"c", "a", "b", "d">(out);
+  };
+
+  Extracted all;
+  const auto json = R"({"not_requested":6,"d":{"x":4},"c":"three","skipped":[{"a":9}],"b":"two","a":10,"after":[1]})"_padded;
+  ASSERT_SUCCESS(extract(json, all));
+  ASSERT_EQUAL(all.a, 10);
+  ASSERT_EQUAL(all.b.value_or(""), "two");
+  ASSERT_EQUAL(all.c, "three");
+  ASSERT_TRUE(all.d.has_value());
+  ASSERT_EQUAL(all.d->x, 4);
+  ASSERT_EQUAL(all.not_requested, 5);
+
+  // The object can still be read, also by another call that has to start again.
+  uint64_t number = 0;
+  ASSERT_SUCCESS(object["not_requested"].get(number));
+  ASSERT_EQUAL(number, 6);
+  Extracted again;
+  ASSERT_SUCCESS(object.extract_into<"a">(again));
+  ASSERT_EQUAL(again.a, 10);
+  ASSERT_EQUAL(again.c, "previous");
+
+  // An optional member that is missing is reset, any other is an error.
+  Extracted some;
+  ASSERT_SUCCESS(extract(R"({"a":10,"c":"three"})"_padded, some));
+  ASSERT_FALSE(some.b.has_value());
+  ASSERT_FALSE(some.d.has_value());
+  ASSERT_ERROR(extract(R"({"a":10,"b":"two","d":{"x":4}})"_padded, some), NO_SUCH_FIELD);
+  ASSERT_ERROR(extract(R"({"c":"three","b":"two","d":{"x":4}})"_padded, some), NO_SUCH_FIELD);
+  ASSERT_ERROR(extract(R"({})"_padded, some), NO_SUCH_FIELD);
+  ASSERT_ERROR(extract(R"({"a":"10","c":"three"})"_padded, some), INCORRECT_TYPE);
+  ASSERT_ERROR(extract(R"({"a":10,"c":"three","b":2})"_padded, some), INCORRECT_TYPE);
+  TEST_SUCCEED();
+}
+
 bool run() {
   return flat_out_of_order() &&
          nested_out_of_order() &&
@@ -409,6 +552,9 @@ bool run() {
          mixed_missing_members() &&
          more_than_64_members() &&
          enum_names() &&
+         extract_some_members() &&
+         extract_members_to_read_later() &&
+         callable_members() &&
          medium_member_name_uses_selector() &&
          long_member_name_falls_back() &&
          forbidden_key_chars_fall_back() &&

@@ -1071,6 +1071,128 @@ simdjson_warn_unused simdjson_inline error_code extract_members(Source &source, 
   return SUCCESS;
 }
 
+// True for a type that is read later from its place in the document: a value, an object or an array of On Demand, or a type
+// that contains one. Visiting lists the types being searched, so that the search terminates.
+template <typename T, typename... Visiting>
+consteval bool is_read_later() {
+  if constexpr (std::is_same_v<T, SIMDJSON_IMPLEMENTATION::ondemand::value>
+                || std::is_same_v<T, SIMDJSON_IMPLEMENTATION::ondemand::object>
+                || std::is_same_v<T, SIMDJSON_IMPLEMENTATION::ondemand::array>) {
+    return true;
+  } else if constexpr ((std::is_same_v<T, Visiting> || ...) || !std::is_class_v<T> || is_builtin_deserializable_v<T>) {
+    return false;
+  } else if constexpr (concepts::optional_type<T> || concepts::smart_pointer<T>) {
+    return is_read_later<std::remove_cvref_t<decltype(*std::declval<T &>())>, T, Visiting...>();
+  } else if constexpr (concepts::string_view_keyed_map<T>) {
+    return is_read_later<std::remove_cvref_t<typename T::mapped_type>, T, Visiting...>();
+  } else if constexpr (concepts::appendable_containers<T>) {
+    return is_read_later<std::remove_cvref_t<typename T::value_type>, T, Visiting...>();
+  } else if constexpr (concepts::container_but_not_string<T>) {
+    return is_read_later<std::remove_cvref_t<std::ranges::range_value_t<T>>, T, Visiting...>();
+  } else if constexpr (user_defined_type<T>) {
+    bool found = false;
+    template for (constexpr auto path : std::define_static_array(eligible_fields(^^T))) {
+      using M = std::remove_cvref_t<typename [: std::meta::type_of([: path :]::leaf) :]>;
+      found = found || is_read_later<M, T, Visiting...>();
+    }
+    return found;
+  } else {
+    return false;
+  }
+}
+
+// The members of T that extract_into reads for FieldNames, if one walk over the object can read them all. Otherwise nothing:
+// when the members of a flattened member are fields too, for a member with annotations that take part in reading it, for a
+// member that is read later, as the walk would go on behind it, and for keys that a key_selector cannot hold.
+template <typename T, constevalutil::fixed_string... FieldNames>
+consteval std::vector<std::meta::info> members_to_extract_at_once() {
+  std::vector<std::meta::info> members;
+  std::vector<std::string_view> keys;
+  template for (constexpr auto mem : std::define_static_array(
+      std::meta::nonstatic_data_members_of(^^T, std::meta::access_context::unchecked()))) {
+    if constexpr (simdjson::detail::is_extractable_member(mem, true)) {
+      if constexpr (simdjson::detail::has_annotation(mem, ^^simdjson::detail::flatten_tag)) {
+        return {};
+      } else if constexpr (simdjson::detail::requested_json_key<FieldNames...>(mem).found) {
+        using M = std::remove_cvref_t<typename [: std::meta::type_of(mem) :]>;
+        if (is_read_later<M>() || has_default<mem>() || accepted_keys_of(mem).size() != 1
+            || simdjson::detail::annotation_of_template(mem, ^^simdjson::detail::with_t) != std::meta::info{}) {
+          return {};
+        }
+        members.push_back(mem);
+        keys.push_back(accepted_keys_of(mem)[0]);
+      }
+    }
+  }
+  return keys_fit_selector(keys) ? members : std::vector<std::meta::info>{};
+}
+
+template <typename T, constevalutil::fixed_string... FieldNames>
+inline constexpr auto cached_members_to_extract = std::define_static_array(members_to_extract_at_once<T, FieldNames...>());
+
+template <typename T, constevalutil::fixed_string... FieldNames>
+consteval std::meta::info extract_selector() {
+  std::vector<std::meta::info> args;
+  template for (constexpr auto mem : cached_members_to_extract<T, FieldNames...>) {
+    static constexpr const char *key = accepted_keys_of(mem)[0];
+    args.push_back(std::meta::reflect_constant(key_fixed_string<key>()));
+  }
+  return std::meta::substitute(^^SIMDJSON_IMPLEMENTATION::ondemand::key_selector, args);
+}
+
+// What object::for_each gets for a member that extract_into reads.
+template <auto mem, typename T>
+simdjson_inline decltype(auto) extract_handler(T &out, bool &seen) noexcept {
+  static_assert(member_hooks_are_noexcept<mem>(),
+                "extract_into is noexcept: the deserialize function of a with<Adapter> annotation "
+                "and a default_from factory must be noexcept");
+  using ondemand_value = SIMDJSON_IMPLEMENTATION::ondemand::value;
+  using M = std::remove_reference_t<decltype((out.[:mem:]))>;
+  if constexpr (concepts::optional_type<M>) {
+    return [&out, &seen](ondemand_value field_value) simdjson_lambda_really_inline -> error_code {
+      seen = true;
+      const error_code error = field_value.get(out.[:mem:]);
+      return error == NO_SUCH_FIELD ? SUCCESS : error;
+    };
+  } else if constexpr (std::is_invocable_v<M &, ondemand_value>) {
+    // for_each would call the member instead of reading it.
+    (void)seen;
+    return [&out](ondemand_value field_value) simdjson_lambda_really_inline -> error_code {
+      return field_value.get(out.[:mem:]);
+    };
+  } else {
+    (void)seen;
+    return (out.[:mem:]);
+  }
+}
+
+// extract_into in one walk. The object must not have been read yet.
+template <constevalutil::fixed_string... FieldNames, typename T>
+simdjson_warn_unused simdjson_inline error_code extract_members_at_once(SIMDJSON_IMPLEMENTATION::ondemand::object &obj, T &out) noexcept(false) {
+  constexpr std::size_t MEMBER_COUNT = cached_members_to_extract<T, FieldNames...>.size();
+  using selector = typename [: extract_selector<T, FieldNames...>() :];
+  std::array<bool, MEMBER_COUNT> seen{};
+  const auto walk = [&]<std::size_t... I>(std::index_sequence<I...>) simdjson_lambda_really_inline {
+    return obj.template for_each<selector>(extract_handler<cached_members_to_extract<T, FieldNames...>[I]>(out, seen[I])...);
+  }(std::make_index_sequence<MEMBER_COUNT>{});
+  if (walk.error) {
+    return walk.error;
+  }
+
+  std::size_t absent_count = 0;
+  std::size_t counter = 0;
+  template for (constexpr auto mem : cached_members_to_extract<T, FieldNames...>) {
+    if constexpr (concepts::optional_type<std::remove_reference_t<decltype((out.[:mem:]))>>) {
+      if (!seen[counter]) {
+        out.[:mem:].reset();
+        ++absent_count;
+      }
+    }
+    ++counter;
+  }
+  return walk.matched_count + absent_count == MEMBER_COUNT ? SUCCESS : NO_SUCH_FIELD;
+}
+
 // Ordered, per-field deserialization: one obj[key] lookup per eligible field
 // (and per alias, until one is found). This is the opt-out path
 // (-DSIMDJSON_DISABLE_KEY_SELECTOR_REFLECTION=1), except for structs with keys
