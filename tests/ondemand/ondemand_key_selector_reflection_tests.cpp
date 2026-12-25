@@ -343,12 +343,72 @@ bool forbidden_key_chars_fall_back() {
   TEST_SUCCEED();
 }
 
+enum class Color { red, green = 7, blue, crimson = red };
+enum class Annotated { first [[= simdjson::rename<"1st">, = simdjson::alias<"first">]], second };
+// A key_selector cannot hold a key with a quote.
+enum class Quoted { plain, quoted [[= simdjson::rename<"a\"b">]] };
+enum class Empty {};
+
+template <typename E>
+bool reads_enum(std::string_view text, simdjson::error_code expected_error, E expected = E{}) {
+  ondemand::parser parser;
+  ondemand::document doc;
+  // As an element of an array, and as the whole document.
+  const padded_string in_array("[" + std::string(text) + ",1]");
+  ondemand::array array;
+  E value{};
+  size_t count = 0;
+  ASSERT_SUCCESS(parser.iterate(in_array).get(doc));
+  ASSERT_SUCCESS(doc.get_array().get(array));
+  for (auto element : array) {
+    if (count++ == 0) {
+      ASSERT_ERROR(element.get(value), expected_error);
+      ASSERT_TRUE(value == expected);
+    }
+  }
+  ASSERT_EQUAL(count, 2);
+
+  const padded_string whole(text);
+  value = E{};
+  ASSERT_SUCCESS(parser.iterate(whole).get(doc));
+  ASSERT_ERROR(doc.get(value), expected_error);
+  ASSERT_TRUE(value == expected);
+  return true;
+}
+
+bool enum_names() {
+  TEST_START();
+  ASSERT_TRUE(reads_enum(R"("red")", SUCCESS, Color::red));
+  ASSERT_TRUE(reads_enum(R"("green")", SUCCESS, Color::green));
+  ASSERT_TRUE(reads_enum(R"("blue")", SUCCESS, Color::blue));
+  ASSERT_TRUE(reads_enum(R"("crimson")", SUCCESS, Color::red));
+  // The same name with an escaped character.
+  ASSERT_TRUE(reads_enum(R"("gr\u0065en")", SUCCESS, Color::green));
+  ASSERT_TRUE(reads_enum<Color>(R"("gree")", INCORRECT_TYPE));
+  ASSERT_TRUE(reads_enum<Color>(R"("greens")", INCORRECT_TYPE));
+  ASSERT_TRUE(reads_enum<Color>(R"("")", INCORRECT_TYPE));
+  ASSERT_TRUE(reads_enum<Color>(R"("green\"")", INCORRECT_TYPE));
+  ASSERT_TRUE(reads_enum<Color>(R"("gr\een")", STRING_ERROR));
+  ASSERT_TRUE(reads_enum<Color>("7", INCORRECT_TYPE));
+  ASSERT_TRUE(reads_enum<Color>("null", INCORRECT_TYPE));
+
+  ASSERT_TRUE(reads_enum(R"("1st")", SUCCESS, Annotated::first));
+  ASSERT_TRUE(reads_enum(R"("first")", SUCCESS, Annotated::first));
+  ASSERT_TRUE(reads_enum(R"("second")", SUCCESS, Annotated::second));
+
+  ASSERT_TRUE(reads_enum(R"("plain")", SUCCESS, Quoted::plain));
+  ASSERT_TRUE(reads_enum(R"("a\"b")", SUCCESS, Quoted::quoted));
+  ASSERT_TRUE(reads_enum<Empty>(R"("none")", INCORRECT_TYPE));
+  TEST_SUCCEED();
+}
+
 bool run() {
   return flat_out_of_order() &&
          nested_out_of_order() &&
          optional_missing() &&
          mixed_missing_members() &&
          more_than_64_members() &&
+         enum_names() &&
          medium_member_name_uses_selector() &&
          long_member_name_falls_back() &&
          forbidden_key_chars_fall_back() &&

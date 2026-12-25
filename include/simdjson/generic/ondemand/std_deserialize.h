@@ -676,6 +676,29 @@ template <typename T>
 using selector_for = typename [: std::meta::substitute(
     ^^SIMDJSON_IMPLEMENTATION::ondemand::key_selector, selector_key_args<T>()) :];
 
+// True when a key_selector can be built for these keys, see below.
+consteval bool keys_fit_selector(const std::vector<std::string_view> &keys) {
+  if (keys.size() > 255) {
+    return false;
+  }
+  for (std::size_t i = 0; i < keys.size(); ++i) {
+    if (keys[i].empty() || keys[i].size() > 63) {
+      return false;
+    }
+    for (char c : keys[i]) {
+      if (c == '\\' || c == '"' || static_cast<unsigned char>(c) < 0x20) {
+        return false;
+      }
+    }
+    for (std::size_t j = i + 1; j < keys.size(); ++j) {
+      if (keys[i] == keys[j]) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 // True when T's accepted keys satisfy every key_selector requirement, so a
 // key_selector can be built for T without a compile-time error. This mirrors the
 // key_selector limits (see key_selector.h): at most 255 keys, each key non-empty
@@ -696,20 +719,49 @@ consteval bool keys_fit_selector() {
     }
     return true;
   }
+  return keys_fit_selector(std::vector<std::string_view>(cached_accepted_keys<T>.begin(), cached_accepted_keys<T>.end()));
+}
+
+// The strings that stand for the enumerators of T, in the order of the enumerators.
+template <typename T>
+consteval std::vector<std::string_view> enum_keys() {
   std::vector<std::string_view> keys;
-  for (const char *key : cached_accepted_keys<T>) { keys.push_back(key); }
-  if (keys.size() > 255) { return false; }
-  for (std::size_t i = 0; i < keys.size(); ++i) {
-    if (keys[i].empty() || keys[i].size() > 63) { return false; }
-    for (char c : keys[i]) {
-      if (c == '\\' || c == '"' || static_cast<unsigned char>(c) < 0x20) { return false; }
-    }
-    for (std::size_t j = i + 1; j < keys.size(); ++j) {
-      if (keys[i] == keys[j]) { return false; }
+  for (std::meta::info enumerator : std::meta::enumerators_of(^^T)) {
+    for (const char *key : accepted_keys_of(enumerator)) {
+      keys.push_back(key);
     }
   }
-  return true;
+  return keys;
 }
+
+// The enumerator that each of enum_keys() stands for.
+template <typename T>
+consteval auto enum_values() {
+  std::array<T, enum_keys<T>().size()> values{};
+  std::size_t count = 0;
+  for (std::meta::info enumerator : std::meta::enumerators_of(^^T)) {
+    for (std::size_t i = 0; i < accepted_keys_of(enumerator).size(); ++i) {
+      values[count++] = std::meta::extract<T>(enumerator);
+    }
+  }
+  return values;
+}
+
+template <typename T>
+consteval std::meta::info enum_selector() {
+  std::vector<std::meta::info> args;
+  static constexpr auto enumerators = std::define_static_array(std::meta::enumerators_of(^^T));
+  template for (constexpr auto enumerator : enumerators) {
+    template for (constexpr const char *key : std::define_static_array(accepted_keys_of(enumerator))) {
+      args.push_back(std::meta::reflect_constant(key_fixed_string<key>()));
+    }
+  }
+  return std::meta::substitute(^^SIMDJSON_IMPLEMENTATION::ondemand::key_selector, args);
+}
+
+// key_selector whose keys are enum_keys().
+template <typename T>
+using enum_selector_for = typename [: enum_selector<T>() :];
 
 // True when the class `adapter` declares a member named deserialize.
 consteval bool declares_deserialize(std::meta::info adapter) {
@@ -1228,9 +1280,22 @@ template <typename T, typename ValT>
   requires(std::is_enum_v<T>)
 error_code tag_invoke(deserialize_tag, ValT &val, T &out) noexcept {
 #if SIMDJSON_STATIC_REFLECTION
+  static constexpr auto enumerators = std::define_static_array(std::meta::enumerators_of(^^T));
+  if constexpr (!enumerators.empty()
+                && key_selector_reflection_detail::keys_fit_selector(key_selector_reflection_detail::enum_keys<T>())) {
+    // Look the string up as it is in the document. A miss may still be a name with escaped characters.
+    using selector = key_selector_reflection_detail::enum_selector_for<T>;
+    static constexpr auto values = key_selector_reflection_detail::enum_values<T>();
+    SIMDJSON_IMPLEMENTATION::ondemand::raw_json_string raw;
+    SIMDJSON_TRY(val.get_raw_json_string().get(raw));
+    const std::size_t index = selector::match_raw(raw);
+    if (index < values.size()) {
+      out = values[index];
+      return SUCCESS;
+    }
+  }
   std::string_view str;
   SIMDJSON_TRY(val.get_string().get(str));
-  static constexpr auto enumerators = std::define_static_array(std::meta::enumerators_of(^^T));
   template for (constexpr auto enum_val : enumerators) {
     template for (constexpr const char *key : std::define_static_array(key_selector_reflection_detail::accepted_keys_of(enum_val))) {
       if (str == std::string_view(key)) {
