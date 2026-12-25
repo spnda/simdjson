@@ -1006,12 +1006,12 @@ consteval bool type_hooks_are_noexcept() {
 }
 
 // extract_into: deserialize the members of `out` requested by FieldNames, or
-// all of them when All, looking up their keys in `source` (a document or an
-// object). Requesting a flattened member requests all of its members; they are
-// read from `source`, like the other members. A member with aliases is looked up
-// under all of its keys, whichever one was requested.
-template <bool All, constevalutil::fixed_string... FieldNames, typename Source, typename T>
-simdjson_warn_unused simdjson_inline error_code extract_members(Source &source, T &out) noexcept(false) {
+// all of them when All, looking up their keys in `source`. Requesting a flattened
+// member requests all of its members; they are read from `source`, like the other
+// members. A member with aliases is looked up under all of its keys, whichever one
+// was requested.
+template <bool All, constevalutil::fixed_string... FieldNames, typename T>
+simdjson_warn_unused simdjson_inline error_code extract_members(SIMDJSON_IMPLEMENTATION::ondemand::object &source, T &out) noexcept(false) {
   template for (constexpr auto mem : std::define_static_array(
       std::meta::nonstatic_data_members_of(^^T, std::meta::access_context::unchecked()))) {
     if constexpr (simdjson::detail::is_extractable_member(mem, true)) {

@@ -542,6 +542,24 @@ bool extract_some_members() {
   ASSERT_ERROR(extract(R"({})"_padded, some), NO_SUCH_FIELD);
   ASSERT_ERROR(extract(R"({"a":"10","c":"three"})"_padded, some), INCORRECT_TYPE);
   ASSERT_ERROR(extract(R"({"a":10,"c":"three","b":2})"_padded, some), INCORRECT_TYPE);
+
+  // The same from the document, which can also be read before and after.
+  Extracted from_document;
+  ASSERT_SUCCESS(parser.iterate(json).get(doc));
+  ASSERT_SUCCESS(doc.extract_into<"c", "a", "b", "d">(from_document));
+  ASSERT_EQUAL(from_document.a, 10);
+  ASSERT_EQUAL(from_document.c, "three");
+  ASSERT_EQUAL(from_document.b.value_or(""), "two");
+  ASSERT_TRUE(from_document.d.has_value());
+  ASSERT_SUCCESS(doc["not_requested"].get(number));
+  ASSERT_EQUAL(number, 6);
+  Extracted after_reading;
+  ASSERT_SUCCESS(doc.extract_into<"a", "c">(after_reading));
+  ASSERT_EQUAL(after_reading.a, 10);
+  ASSERT_EQUAL(after_reading.c, "three");
+  const auto array = "[1]"_padded;
+  ASSERT_SUCCESS(parser.iterate(array).get(doc));
+  ASSERT_ERROR(doc.extract_into<"b">(from_document), INCORRECT_TYPE);
   TEST_SUCCEED();
 }
 
